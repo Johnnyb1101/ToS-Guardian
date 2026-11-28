@@ -4,7 +4,10 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const C = require('./final-corpus-lib');
-const { readChecklist, gradeFindings, GradingEvidenceError } = require('./maintenance-prompt-quality-checklist');
+const {
+  readChecklist, gradeFindings, gradeNumberedFindings, makeGradingPassages,
+  readClaimInventory, gradeClaimIdFindings, GradingEvidenceError,
+} = require('./maintenance-prompt-quality-checklist');
 const { localPaths } = require('./maintenance-local-path');
 const { sameLocalDirectory } = require('./maintenance-dependency-smoke-approval');
 const { openObservedBudget } = require('./maintenance-observed-budget');
@@ -15,7 +18,7 @@ const {
 } = require('./maintenance-prompt-quality');
 const {
   independentRequest, validateQualityRequest, readQualityResponse, readIndependentGrade, checkAnalyzerHeadings,
-  MAX_RESPONSE_BYTES,
+  addAnalyzerHeadingContext, MAX_RESPONSE_BYTES,
 } = require('./maintenance-prompt-quality-provider');
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -97,19 +100,21 @@ function inputText(attachments, descriptor, label) {
   return text;
 }
 
+function readSource(protocol, sample, attachments) {
+  const text = inputText(attachments, sample.source, 'source');
+  if (protocol.v === 1) return { ...sample, text };
+  const checklistText = inputText(attachments, sample.checklist, 'checklist');
+  return { ...sample, text, checklistText, checkpoints: readChecklist(checklistText, sample, text) };
+}
+
 function readSources(protocol, attachments) {
-  return new Map(protocol.corpus.samples.map(sample => {
-    const text = inputText(attachments, sample.source, 'source');
-    if (protocol.v === 1) return [sample.id, { ...sample, text }];
-    const checklistText = inputText(attachments, sample.checklist, 'checklist');
-    const checkpoints = readChecklist(checklistText, sample, text);
-    return [sample.id, { ...sample, text, checklistText, checkpoints }];
-  }));
+  return new Map(protocol.corpus.samples.map(sample => [sample.id, readSource(protocol, sample, attachments)]));
 }
 
 function callScope(run, stage, build, protocol, pricing) {
   if (stage === 'independent') {
-    return { provider: 'openai', stage, model: protocol.independentJudge.model, pricing: pricing.independent };
+    const { model, findingsFormat, reasoningEffort } = protocol.independentJudge;
+    return { provider: 'openai', stage, model, pricing: pricing.independent, findingsFormat, reasoningEffort };
   }
   const model = build.release.config.policy.models[run.provider][stage === 'judge' ? 'jury' : 'default'];
   return { provider: run.provider, stage, model, pricing: pricing[run.provider][stage] };
@@ -173,7 +178,7 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
         const call = callScope(run, stage, build, protocol, bound.pricing);
         const id = promptQualityCallId(run, stage);
         const request = stage === 'independent'
-          ? independentRequest(call.model, call.pricing.maxOutputTokens, judgePrompt, sample.text, rubric, summary, sample.checklistText)
+          ? independentRequest(call.model, call.pricing.maxOutputTokens, judgePrompt, sample.text, rubric, summary, sample.checklistText, call)
           : await shapeRequest({
             provider: run.provider, stage, build: structuredClone(build), buildHash,
             sourceUrl: sample.provenance.url, sourceText: sample.text, sourceHash: sample.source.sha256,
@@ -244,7 +249,9 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
           if (stage === 'independent') {
             if (protocol.v === 2) {
               try {
-                independentGrade = gradeFindings(result.text, sample, summary);
+                if (result.outputLimitReached) throw new GradingEvidenceError('Independent grader output limit reached');
+                const grade = call.findingsFormat === 'numbered-passages' ? gradeNumberedFindings : gradeFindings;
+                independentGrade = grade(result.text, sample, summary);
               } catch (error) {
                 // The usage has settled. Keep the reply and collect the remaining observations.
                 if (!(error instanceof GradingEvidenceError)) throw error;
@@ -303,4 +310,65 @@ function runPromptQualityRehearsal(input) {
   });
 }
 
-module.exports = { readSources, runBoundPromptQuality, runPromptQualityRehearsal };
+// Archived claim review prepares request bytes and scores an already captured
+// receipt. It does not open credentials, a transport, or an evaluation journal.
+function prepareArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, observationLogHash,
+  attachments, inventoryBytes, reviewedInventorySha256 }) {
+  const bound = validatePromptQualityPlan(plan, approvedPlanHash);
+  const { protocol } = bound;
+  requireThat(protocol.v === 2 && protocol.independentJudge.model === 'gpt-6-luna' &&
+    protocol.independentJudge.findingsFormat === 'numbered-passages' && protocol.independentJudge.reasoningEffort === 'low',
+  'Archived claim review requires a fixed-checklist numbered Luna plan');
+  requireThat(C.isHash(archivedReportHash) && report?.hash === archivedReportHash &&
+    C.bodyHash(report) === archivedReportHash && report.kind === 'maintenance-prompt-quality-run-report' &&
+    report.origin === 'captured-runtime' && report.planHash === bound.hash && report.protocolHash === protocol.hash &&
+    Array.isArray(report.observations), 'Verified captured evaluation report required');
+  const matches = report.observations.filter(row => row.log?.sha256 === observationLogHash);
+  requireThat(C.isHash(observationLogHash) && matches.length === 1 &&
+    matches[0].origin === 'captured-runtime', 'Unique captured Analyzer observation required');
+  const observation = matches[0];
+  const sampleRecord = protocol.corpus.samples.find(sample => sample.id === observation.sampleId);
+  requireThat(sampleRecord && C.canonicalJson(observation.checklist) === C.canonicalJson(sampleRecord.checklist),
+    'Captured observation does not match the frozen checklist');
+
+  const sample = readSource(protocol, sampleRecord, attachments);
+  const analyzerOutput = observation.stages.analyzer.output;
+  const summary = inputText(attachments, analyzerOutput, 'archived Analyzer output');
+  requireThat(C.isHash(reviewedInventorySha256) && Buffer.isBuffer(inventoryBytes) &&
+    sha(inventoryBytes) === reviewedInventorySha256, 'Reviewed claim inventory SHA-256 required');
+  const passages = makeGradingPassages(sample.text, summary);
+  const analyzerPassages = addAnalyzerHeadingContext(passages.analyzerPassages);
+  const inventory = readClaimInventory(utf8(inventoryBytes), analyzerOutput.sha256, analyzerPassages);
+  const review = { sourcePassages: passages.sourcePassages, analyzerPassages, claims: inventory.claims };
+  const call = { ...callScope(null, 'independent', null, protocol, bound.pricing), findingsFormat: 'claim-ids' };
+  const rubric = inputText(attachments, protocol.rubric, 'rubric');
+  const prompt = inputText(attachments, protocol.independentJudge.prompt, 'independent judge prompt');
+  const request = independentRequest(call.model, call.pricing.maxOutputTokens, prompt,
+    sample.text, rubric, summary, sample.checklistText, { ...call, review });
+  const { bytes } = validateQualityRequest(request, call);
+  const binding = {
+    planHash: bound.hash, archivedReportHash, observationLogHash, analyzerSha256: analyzerOutput.sha256,
+    inventorySha256: reviewedInventorySha256, requestSha256: sha(bytes),
+  };
+
+  function gradeCapturedResponse({ archivedCaptureHash, delivery }) {
+    requireThat(C.isHash(archivedCaptureHash) && Buffer.isBuffer(delivery?.response), 'Verified grading capture required');
+    const responseSha256 = sha(delivery.response);
+    // The caller supplies this digest from a trusted, separately retained capture.
+    const capture = { kind: 'archived-claim-review-capture', requestSha256: binding.requestSha256,
+      responseSha256, status: delivery.status, requestId: delivery.requestId };
+    requireThat(C.digest(capture) === archivedCaptureHash, 'Archived grading capture does not match the prepared request and response');
+    const result = readQualityResponse(delivery, call);
+    const record = { ...binding, archivedCaptureHash, responseSha256, usage: result.usage };
+    try {
+      if (result.outputLimitReached) throw new GradingEvidenceError('Independent grader output limit reached');
+      return { ...record, independentGrade: gradeClaimIdFindings(result.text, sample, review) };
+    } catch (error) {
+      if (!(error instanceof GradingEvidenceError)) throw error;
+      return { ...record, independentGrade: null, independentGradeError: error.message };
+    }
+  }
+  return { ...binding, request, gradeCapturedResponse };
+}
+
+module.exports = { readSources, runBoundPromptQuality, runPromptQualityRehearsal, prepareArchivedClaimReview };

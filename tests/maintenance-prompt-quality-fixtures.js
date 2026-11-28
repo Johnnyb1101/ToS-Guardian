@@ -8,7 +8,9 @@ const { makeRelease } = require('./final-test-fixtures');
 
 const ANTHROPIC_INPUT_CHECK = Object.freeze({ method: 'count-tokens', maxEstimatedInputTokens: 56_000, maxInputTokens: 64_000 });
 
-function createQualityFixture(journalDirectory, { checkAnthropicInput = false, fixedChecklist = false, editChecklist } = {}) {
+function createQualityFixture(journalDirectory, {
+  checkAnthropicInput = false, fixedChecklist = false, numberedPassages = false, editChecklist,
+} = {}) {
   const attachments = new Map(), builds = {}, archives = {};
   function retain(text) {
     const bytes = Buffer.from(text);
@@ -58,6 +60,7 @@ function createQualityFixture(journalDirectory, { checkAnthropicInput = false, f
     editChecklist?.(checklist);
     sample.checklist = retain(JSON.stringify(checklist, null, 2));
   }
+  if (numberedPassages) Object.assign(spec.independentJudge, { findingsFormat: 'numbered-passages', reasoningEffort: 'low' });
   if (checkAnthropicInput) spec.anthropicInputCheck = ANTHROPIC_INPUT_CHECK;
   const protocol = Q.createPromptQualityProtocol(spec);
   const payload = C.seal({ v: 1, kind: 'preregistration', protocolHash: protocol.hash, reviewer: 'protocol', observedAt: now,
@@ -66,6 +69,8 @@ function createQualityFixture(journalDirectory, { checkAnthropicInput = false, f
   const rate = (responseModel, maxOutputTokens, maxInputTokens = 128_000) => ({ responseModel, maxOutputTokens, maxInputTokens,
     inputMicrodollarsPerMillion: 1000, outputMicrodollarsPerMillion: 2000 });
   const pricing = { independent: rate(spec.independentJudge.model, 8000) };
+  if (numberedPassages) Object.assign(pricing.independent, { maxInputTokens: 16_000,
+    inputMicrodollarsPerMillion: 500_000, outputMicrodollarsPerMillion: 750_000 });
   for (const provider of Q.PROVIDERS) {
     const models = builds.baseline.release.config.policy.models[provider];
     const cap = provider === 'anthropic' ? spec.anthropicInputCheck?.maxInputTokens : undefined;
