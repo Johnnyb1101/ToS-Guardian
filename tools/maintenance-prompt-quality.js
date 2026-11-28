@@ -227,6 +227,92 @@ const OBSERVED_BUILD_PAIRS = new Map([
       }
     ]
   }],
+  ['a89a91c18e2f0444db060383a9e8b8729d4a73921c5a18a9561654d48abec538', {
+    "requiredProtocolVersion": 2,
+    "builds": {
+      "baseline": {
+        "commit": "0347e313748ca0864ae36b0aad3282e039f2611a",
+        "artifact": {
+          "bytes": 266987520,
+          "manifestDigest": "sha256:49313ce37edaf27c893f7c00e33668ab24ad0b2126d182fa57d1ac053378b93a",
+          "sha256": "92ffd1300ad4b98487afea999604990b69133b8aa0732a8b62f17d32956f6a6c"
+        },
+        "configHash": "1ae951683cb4575415dab18c1327dcec53648ccd30a4a5bf6817189a8203de98"
+      },
+      "candidate": {
+        "commit": "904bf1d507744d6b44a8eb1868bf96e3e46d9bf8",
+        "artifact": {
+          "bytes": 266997760,
+          "manifestDigest": "sha256:13e4a7ceb28592e68a7fecdc13450a8f5155960360f1d67c12aec8a903a7a6af",
+          "sha256": "9713b703a3cb3b9d8c385f6a57c4453892d1983ae5f32d162f3b1b374a02250b"
+        },
+        "configHash": "cc5c5402155dfe69e2476d5028eb958a380b44ac41e039c72869d7522b80e555"
+      }
+    },
+    "changes": [
+      {
+        "path": [
+          "policy",
+          "promptHashes",
+          "analyzer"
+        ],
+        "baseline": "b3f91f89df64b658f1e68d01ad54e17e2ca6a9944bf68160ff2d013cf8228664",
+        "candidate": "6d2176811984e395686aa14f42bc997b2886143a3fea58c9d7445c9b82f517b9"
+      },
+      {
+        "path": [
+          "policy",
+          "versions",
+          "promptComposition"
+        ],
+        "baseline": "3d825f277caa1a3573b35e42e492cbb335a91b005eab452b4122781cb6a6b73e",
+        "candidate": "74aad23c2983068fcd2ade8761d8e08c74455f625080a367e048d8bd11b70bb1"
+      },
+      {
+        "path": [
+          "policy",
+          "versions",
+          "serverPipeline"
+        ],
+        "baseline": "dc01e76600e0dab933f68122e3234d1c4bab2aa5a1ebf23b7fd6c1d9ef757222",
+        "candidate": "af60c6c4b8d0a2e00a5a97e9199b7aa18bb6bb0b783336e64c6614d13808f389"
+      }
+    ],
+    "additionalOfflineSources": [
+      {
+        "url": "https://www.uspto.gov/terms-use-uspto-websites",
+        "sha256": "a1eda8e508a2770b9bb8edbdadec1522c2070531cfa6dd8ffd9b9fdaeab8b040"
+      },
+      {
+        "url": "https://www.nist.gov/copyrights-disclaimers",
+        "sha256": "66564691e940f3db4a7067929578d3ef8802c5978754bb48af6ac6737a130103"
+      },
+      {
+        "url": "https://www.archives.gov/global-pages/privacy.html",
+        "sha256": "ca086b238198b1d2ec218215ab6b5c675bc232adbf92419bd89bf8e70403f93d"
+      },
+      {
+        "url": "https://www.federalreserve.gov/website-linking-policies.htm",
+        "sha256": "b1fc2cf0e39b534da4cb5f5537b02a408db2a4270e0d3da03c2dea227b972939"
+      },
+      {
+        "url": "https://studio.blender.org/terms-and-conditions/",
+        "sha256": "4ce5363f5beafaecd64b33d3d36f83465d9be13d4e49c63e421327dcc5a93046"
+      },
+      {
+        "url": "https://osmfoundation.org/wiki/Terms_of_Use",
+        "sha256": "64de5cdea9e6ccb7571de332912d6c3689d78087f2a8bba12dc190aceab8154f"
+      },
+      {
+        "url": "https://www.w3.org/policies/privacy/",
+        "sha256": "b989d1d205e56fc602aa78440655cde55259e267054ceb754ee4700667b6be83"
+      },
+      {
+        "url": "https://www.nsf.gov/policies/privacy",
+        "sha256": "59ba5cd859931d014ec31cf79ba03a46d3f59ef3a125a0770fc7bbf5c86b4627"
+      }
+    ]
+  }],
 ]);
 const OFFLINE_SOURCES = [
   {
