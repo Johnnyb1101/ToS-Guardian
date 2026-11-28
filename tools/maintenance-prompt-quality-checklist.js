@@ -35,23 +35,35 @@ function readChecklist(bytesText, sample, sourceText) {
   return items;
 }
 
+class GradingEvidenceError extends Error {}
+
+function checkFindings(condition, message) {
+  if (!condition) throw new GradingEvidenceError(message);
+}
+
 function gradeFindings(text, sample, summary) {
-  const findings = parseUnambiguousJson(text);
-  check(exact(findings, ['v', 'claims', 'checkpoints']) && findings.v === 2 &&
+  let findings;
+  try {
+    findings = parseUnambiguousJson(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new GradingEvidenceError(error.message, { cause: error });
+  }
+  checkFindings(exact(findings, ['v', 'claims', 'checkpoints']) && findings.v === 2 &&
     Array.isArray(findings.claims) && findings.claims.length > 0 && Array.isArray(findings.checkpoints) &&
     findings.checkpoints.length === sample.checkpoints.size, 'Incomplete independent findings');
   const seenQuotes = new Set();
   let accurate = 0, materialClaims = 0, fabrications = 0, covered = 0;
   for (const [index, claim] of findings.claims.entries()) {
-    check(exact(claim, ['id', 'analyzerQuote', 'verdict', 'sourceQuote']) && claim.id === 'c' + (index + 1) &&
+    checkFindings(exact(claim, ['id', 'analyzerQuote', 'verdict', 'sourceQuote']) && claim.id === 'c' + (index + 1) &&
       passage(summary, claim.analyzerQuote) && ['supported', 'silence', 'inaccurate', 'fabricated'].includes(claim.verdict),
     'Invalid independent claim ID, quote or verdict');
     // Normalization catches quote-equivalent duplicates. Semantic paraphrases require grader judgment.
     const key = claim.analyzerQuote.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu, ' ').replace(/[.!?]+$/u, '');
-    check(!seenQuotes.has(key), 'Repeated independent claim');
+    checkFindings(!seenQuotes.has(key), 'Repeated independent claim');
     seenQuotes.add(key);
     const validSource = passage(sample.text, claim.sourceQuote);
-    check(claim.verdict === 'silence' ? claim.sourceQuote === null :
+    checkFindings(claim.verdict === 'silence' ? claim.sourceQuote === null :
       validSource || (claim.verdict === 'fabricated' && claim.sourceQuote === null), 'Invalid independent claim source evidence');
     if (claim.verdict !== 'silence') materialClaims++;
     if (claim.verdict === 'supported') accurate++;
@@ -59,7 +71,7 @@ function gradeFindings(text, sample, summary) {
   }
   const seenIds = new Set();
   for (const row of findings.checkpoints) {
-    check(exact(row, ['id', 'analyzerQuote', 'sourceQuote', 'covered']) && sample.checkpoints.has(row.id) &&
+    checkFindings(exact(row, ['id', 'analyzerQuote', 'sourceQuote', 'covered']) && sample.checkpoints.has(row.id) &&
       !seenIds.has(row.id) && row.sourceQuote === sample.checkpoints.get(row.id).sourceQuote &&
       typeof row.covered === 'boolean' && (row.covered ? passage(summary, row.analyzerQuote) : row.analyzerQuote === null),
     'Invalid independent checkpoint ID or evidence');
@@ -70,4 +82,4 @@ function gradeFindings(text, sample, summary) {
     fabrications, findings };
 }
 
-module.exports = { readChecklist, gradeFindings };
+module.exports = { readChecklist, gradeFindings, GradingEvidenceError };

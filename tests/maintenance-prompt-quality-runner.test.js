@@ -79,7 +79,7 @@ function setup(t, options) {
     const [provider, arm, , , stage] = id.split(':');
     const responseId = id.replaceAll(':', '-');
     const summary = options?.fixedChecklist ? FIXED_SUMMARY : arm === 'baseline' ? MISSING : COMPLETE;
-    const grade = options?.fixedChecklist ? JSON.stringify(options.findings ?? FINDINGS) : GRADE;
+    const grade = options?.fixedChecklist ? JSON.stringify(FINDINGS) : GRADE;
     const content = stage === 'analyzer' ? summary : stage === 'independent' ? grade : 'Fixture stage output.';
     const responseModel = stage === 'independent' ? pricing.independent.responseModel : pricing[provider][stage].responseModel;
     const body = provider === 'anthropic' && stage !== 'independent' ? {
@@ -195,14 +195,57 @@ test('structured receipts reject invalid evidence, IDs and incomplete coverage',
   }
 });
 
-test('invalid structured receipts halt after settlement and retain raw evidence', async t => {
-  const input = setup(t, { fixedChecklist: true, findings: { ...FINDINGS, checkpoints: [] } });
-  await assert.rejects(runPromptQualityRehearsal(input), /[Ii]ndependent/);
+function setGradingFixture(input, id, content) {
+  const delivery = input.fixtures.get(id);
+  const body = JSON.parse(delivery.response);
+  body.choices[0].message.content = content;
+  delivery.response = Buffer.from(JSON.stringify(body));
+  return delivery.response;
+}
+
+test('invalid structured grades retain settled evidence and the remaining calls continue', async t => {
+  const input = setup(t, { fixedChecklist: true });
+  const graderCalls = input.plan.calls.filter(call => call.id.endsWith(':independent'));
+  const findings = structuredClone(FINDINGS);
+  findings.claims[0].analyzerQuote = 'They collect an email.';
+  const rejected = [
+    [JSON.stringify(findings), 'Invalid independent claim ID, quote or verdict'],
+    ['{', 'Invalid JSON'],
+    ['{"v":2,"v":2,"claims":[],"checkpoints":[]}', 'Duplicate JSON member'],
+  ];
+  const responses = rejected.map(([content], index) => setGradingFixture(input, graderCalls[index].id, content));
+  const report = await runPromptQualityRehearsal(input);
+  const { observations } = report;
+  const evidence = ref => fs.readFileSync(path.join(input.outputDirectory, 'evidence', ref.sha256));
+  assert.deepEqual([report.providerCalls, report.fixtureDeliveries, observations.length], [0, 16, 4]);
+  assert.equal(report.evaluationPassed, false);
+  assert.ok(report.budget.attempts.every(attempt => attempt.status === 'settled'));
+  assert.equal(journalEvents(input).filter(event => event.type === 'settle').length, 16);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(input.outputDirectory, 'prompt-quality-run.json'))), report);
+  for (const [index, [content, message]] of rejected.entries()) {
+    const row = observations[index];
+    const stage = row.stages.independent;
+    assert.equal(row.independentGrade, null);
+    assert.equal(row.independentGradeError, message);
+    assert.equal(stage.independentGradeError, message);
+    assert.deepEqual(evidence(stage.response), responses[index]);
+    assert.equal(evidence(stage.output).toString('utf8'), content);
+    assert.equal(JSON.parse(evidence(stage.log)).independentGradeError, message);
+  }
+  const valid = observations.at(-1);
+  assert.deepEqual(valid.independentGrade, { accuracy: 1 / 2, completeness: 1, fabrications: 1, findings: FINDINGS });
+  assert.equal(Object.hasOwn(valid, 'independentGradeError'), false);
+  assert.equal(Object.hasOwn(valid.stages.independent, 'independentGradeError'), false);
+});
+
+test('invalid legacy grades still halt after settlement', async t => {
+  const input = setup(t);
+  const grader = input.plan.calls[3];
+  assert.match(grader.id, /:independent$/);
+  setGradingFixture(input, grader.id, '{}');
+  await assert.rejects(runPromptQualityRehearsal(input), /Independent grade is incomplete or invalid/);
   assert.equal(journalEvents(input).filter(event => event.type === 'settle').length, 4);
   assert.equal(fs.existsSync(path.join(input.outputDirectory, 'prompt-quality-run.json')), false);
-  const delivery = input.fixtures.get(input.plan.calls[3].id);
-  const hash = crypto.createHash('sha256').update(delivery.response).digest('hex');
-  assert.deepEqual(fs.readFileSync(path.join(input.outputDirectory, 'evidence', hash)), delivery.response);
 });
 
 test('v2 permits the optional heading once after all required headings', () => {

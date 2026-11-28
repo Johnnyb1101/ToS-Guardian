@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const C = require('./final-corpus-lib');
-const { readChecklist, gradeFindings } = require('./maintenance-prompt-quality-checklist');
+const { readChecklist, gradeFindings, GradingEvidenceError } = require('./maintenance-prompt-quality-checklist');
 const { localPaths } = require('./maintenance-local-path');
 const { sameLocalDirectory } = require('./maintenance-dependency-smoke-approval');
 const { openObservedBudget } = require('./maintenance-observed-budget');
@@ -168,7 +168,7 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
       const build = protocol.builds[run.arm];
       const buildHash = C.digest(build);
       const stages = {};
-      let summary, headingCheck, independentGrade;
+      let summary, headingCheck, independentGrade, independentGradeError;
       for (const stage of STAGES) {
         const call = callScope(run, stage, build, protocol, bound.pricing);
         const id = promptQualityCallId(run, stage);
@@ -241,11 +241,23 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
         }
         try {
           if (stage !== 'independent') await verifyImageReplay(replayResponse, build, call, result);
-          if (stage === 'independent') independentGrade = protocol.v === 2
-            ? gradeFindings(result.text, sample, summary) : readIndependentGrade(result.text);
+          if (stage === 'independent') {
+            if (protocol.v === 2) {
+              try {
+                independentGrade = gradeFindings(result.text, sample, summary);
+              } catch (error) {
+                // The usage has settled. Keep the reply and collect the remaining observations.
+                if (!(error instanceof GradingEvidenceError)) throw error;
+                independentGrade = null;
+                independentGradeError = error.message;
+              }
+            } else {
+              independentGrade = readIndependentGrade(result.text);
+            }
+          }
           const observation = { provider: call.provider, model: call.model, responseModel: call.pricing.responseModel,
             capture: captureRef, request: requestRef, response, output: keep(Buffer.from(result.text)), receipt,
-            usage: result.usage, ...(inputCheck && { inputCheck }) };
+            usage: result.usage, ...(inputCheck && { inputCheck }), ...(independentGradeError && { independentGradeError }) };
           stages[stage] = { ...observation, log: keep(encode({
             kind: 'prompt-quality-completed-call', planHash: bound.hash, origin, callId: id, ...observation,
           })) };
@@ -258,7 +270,9 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
           headingCheck = checkAnalyzerHeadings(summary, protocol.v);
         }
       }
-      const observation = { ...run, origin, buildHash, sourceHash: sample.source.sha256, ...(sample.checklist && { checklist: sample.checklist }), stages, headingCheck, independentGrade };
+      const observation = { ...run, origin, buildHash, sourceHash: sample.source.sha256,
+        ...(sample.checklist && { checklist: sample.checklist }), stages, headingCheck, independentGrade,
+        ...(independentGradeError && { independentGradeError }) };
       observations.push({ ...observation, log: keep(encode(observation)) });
     }
 
