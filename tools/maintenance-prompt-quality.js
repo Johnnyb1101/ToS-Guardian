@@ -347,8 +347,12 @@ function validatePromptQualityProtocol(protocol) {
     if (protocol.v === 2) requireThat(same(c, {
       minAccuracy: 0.9, minCompleteness: 0.8, maxFabrications: 0, maxMeanRegression: 0.05,
     }), 'Fixed grading thresholds required');
-    requireThat(descriptor(protocol.rubric) && exact(protocol.independentJudge, ['model', 'prompt']) &&
-      modelId(protocol.independentJudge.model) && descriptor(protocol.independentJudge.prompt), 'Invalid rubric or independent judge');
+    const judge = protocol.independentJudge;
+    const legacyJudge = exact(judge, ['model', 'prompt']);
+    const numberedJudge = protocol.v === 2 && exact(judge, ['model', 'prompt', 'findingsFormat', 'reasoningEffort']) &&
+      judge.model === 'gpt-6-luna' && judge.findingsFormat === 'numbered-passages' && judge.reasoningEffort === 'low';
+    requireThat(descriptor(protocol.rubric) && (legacyJudge || numberedJudge) &&
+      modelId(judge.model) && descriptor(judge.prompt), 'Invalid rubric or independent judge');
     requireThat(exact(protocol.reviewers, ROLES) && Object.values(protocol.reviewers).every(id) &&
       new Set(Object.values(protocol.reviewers)).size === ROLES.length, 'Distinct reviewer identities required');
     return { valid: true, reasons: [] };

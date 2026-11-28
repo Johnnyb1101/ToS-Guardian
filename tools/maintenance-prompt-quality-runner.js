@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const C = require('./final-corpus-lib');
-const { readChecklist, gradeFindings, GradingEvidenceError } = require('./maintenance-prompt-quality-checklist');
+const { readChecklist, gradeFindings, gradeNumberedFindings, GradingEvidenceError } = require('./maintenance-prompt-quality-checklist');
 const { localPaths } = require('./maintenance-local-path');
 const { sameLocalDirectory } = require('./maintenance-dependency-smoke-approval');
 const { openObservedBudget } = require('./maintenance-observed-budget');
@@ -109,7 +109,8 @@ function readSources(protocol, attachments) {
 
 function callScope(run, stage, build, protocol, pricing) {
   if (stage === 'independent') {
-    return { provider: 'openai', stage, model: protocol.independentJudge.model, pricing: pricing.independent };
+    const { model, findingsFormat, reasoningEffort } = protocol.independentJudge;
+    return { provider: 'openai', stage, model, pricing: pricing.independent, findingsFormat, reasoningEffort };
   }
   const model = build.release.config.policy.models[run.provider][stage === 'judge' ? 'jury' : 'default'];
   return { provider: run.provider, stage, model, pricing: pricing[run.provider][stage] };
@@ -173,7 +174,7 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
         const call = callScope(run, stage, build, protocol, bound.pricing);
         const id = promptQualityCallId(run, stage);
         const request = stage === 'independent'
-          ? independentRequest(call.model, call.pricing.maxOutputTokens, judgePrompt, sample.text, rubric, summary, sample.checklistText)
+          ? independentRequest(call.model, call.pricing.maxOutputTokens, judgePrompt, sample.text, rubric, summary, sample.checklistText, call)
           : await shapeRequest({
             provider: run.provider, stage, build: structuredClone(build), buildHash,
             sourceUrl: sample.provenance.url, sourceText: sample.text, sourceHash: sample.source.sha256,
@@ -244,7 +245,9 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
           if (stage === 'independent') {
             if (protocol.v === 2) {
               try {
-                independentGrade = gradeFindings(result.text, sample, summary);
+                if (result.outputLimitReached) throw new GradingEvidenceError('Independent grader output limit reached');
+                const grade = call.findingsFormat === 'numbered-passages' ? gradeNumberedFindings : gradeFindings;
+                independentGrade = grade(result.text, sample, summary);
               } catch (error) {
                 // The usage has settled. Keep the reply and collect the remaining observations.
                 if (!(error instanceof GradingEvidenceError)) throw error;

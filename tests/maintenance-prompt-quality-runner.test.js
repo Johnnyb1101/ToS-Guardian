@@ -10,9 +10,9 @@ const C = require('../tools/final-corpus-lib');
 const F = require('../tools/maintenance-final-evidence');
 const { AUTHORIZATION_PURPOSE, checkAuthorization, strictCanonicalJson } = require('../tools/sites-lib');
 const { runBoundPromptQuality, runPromptQualityRehearsal } = require('../tools/maintenance-prompt-quality-runner');
-const { checkAnalyzerHeadings, readQualityResponse } = require('../tools/maintenance-prompt-quality-provider');
-const { createPromptQualityPlan } = require('../tools/maintenance-prompt-quality');
-const { gradeFindings } = require('../tools/maintenance-prompt-quality-checklist');
+const { checkAnalyzerHeadings, readQualityResponse, independentRequest, validateQualityRequest } = require('../tools/maintenance-prompt-quality-provider');
+const { createPromptQualityPlan, createPromptQualityProtocol } = require('../tools/maintenance-prompt-quality');
+const { gradeFindings, makeGradingPassages } = require('../tools/maintenance-prompt-quality-checklist');
 const { createQualityFixture } = require('./maintenance-prompt-quality-fixtures');
 
 const HEADINGS = [
@@ -60,6 +60,14 @@ const FINDINGS = { v: 2, claims: CLAIMS, checkpoints: [
   { id: 'email', analyzerQuote: 'They collect email.', sourceQuote: 'collects an email address', covered: true },
 ] };
 
+function numberedFixtureFindings() {
+  const { analyzerPassages, sourcePassages } = makeGradingPassages('Our service collects an email address.', FIXED_SUMMARY);
+  const analyzerPassage = analyzerPassages.find(row => row.text.includes(CLAIMS[0].analyzerQuote)).id;
+  const sourcePassage = sourcePassages.find(row => row.text.includes(CLAIMS[0].sourceQuote)).id;
+  return { v: 2, claims: [{ id: 'c1', analyzerPassage, verdict: 'supported', sourcePassage }],
+    checkpoints: [{ id: 'email', analyzerPassage }] };
+}
+
 function setup(t, options) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tos-prompt-quality-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -79,7 +87,8 @@ function setup(t, options) {
     const [provider, arm, , , stage] = id.split(':');
     const responseId = id.replaceAll(':', '-');
     const summary = options?.fixedChecklist ? FIXED_SUMMARY : arm === 'baseline' ? MISSING : COMPLETE;
-    const grade = options?.fixedChecklist ? JSON.stringify(FINDINGS) : GRADE;
+    const grade = options?.fixedChecklist
+      ? JSON.stringify(options.numberedPassages ? numberedFixtureFindings() : FINDINGS) : GRADE;
     const content = stage === 'analyzer' ? summary : stage === 'independent' ? grade : 'Fixture stage output.';
     const responseModel = stage === 'independent' ? pricing.independent.responseModel : pricing[provider][stage].responseModel;
     const body = provider === 'anthropic' && stage !== 'independent' ? {
@@ -246,6 +255,112 @@ test('invalid legacy grades still halt after settlement', async t => {
   await assert.rejects(runPromptQualityRehearsal(input), /Independent grade is incomplete or invalid/);
   assert.equal(journalEvents(input).filter(event => event.type === 'settle').length, 4);
   assert.equal(fs.existsSync(path.join(input.outputDirectory, 'prompt-quality-run.json')), false);
+});
+
+function lunaCapDelivery(requestId) {
+  // The retained OSM candidate response with its transient provider identifiers removed.
+  const response = {
+    id: 'saved-luna-length-fixture', object: 'chat.completion', model: 'gpt-6-luna', service_tier: 'default',
+    choices: [{ index: 0, finish_reason: 'length',
+      message: { role: 'assistant', content: '', refusal: null, annotations: [] } }],
+    usage: { prompt_tokens: 9365, completion_tokens: 8000, total_tokens: 17365,
+      prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 9362, audio_tokens: 0 },
+      completion_tokens_details: { reasoning_tokens: 8000, audio_tokens: 0,
+        accepted_prediction_tokens: 0, rejected_prediction_tokens: 0 } },
+  };
+  return { status: 200, requestId, response: Buffer.from(JSON.stringify(response)) };
+}
+
+test('numbered Luna mode is bound by the fixed-checklist protocol and request', () => {
+  const { spec, protocol, pricing } = createQualityFixture(null, { fixedChecklist: true, numberedPassages: true });
+  assert.equal(protocol.independentJudge.reasoningEffort, 'low');
+  const call = { provider: 'openai', stage: 'independent', model: 'gpt-6-luna', pricing: pricing.independent,
+    findingsFormat: 'numbered-passages', reasoningEffort: 'low' };
+  const built = independentRequest(call.model, pricing.independent.maxOutputTokens, 'Grade.', 'Source.', 'Rubric.',
+    '**Analyzer.**', '{}', protocol.independentJudge);
+  const shaped = JSON.parse(validateQualityRequest(built, call).bytes);
+  assert.equal(shaped.reasoning_effort, 'low');
+  assert.deepEqual(JSON.parse(shaped.messages[1].content), {
+    ...makeGradingPassages('Source.', '**Analyzer.**'), rubric: 'Rubric.', checklist: '{}',
+  });
+  assert.throws(() => validateQualityRequest(built, {...call, findingsFormat: undefined}), /Unexpected evaluation request/);
+  built.body = JSON.stringify({ ...shaped, reasoning_effort: 'medium' });
+  assert.throws(() => validateQualityRequest(built, call), /Unexpected evaluation request/);
+  for (const changed of [
+    { findingsFormat: 'unknown' }, { reasoningEffort: 'medium' }, { model: 'another-model' },
+  ]) {
+    assert.throws(() => createPromptQualityProtocol({ ...spec, independentJudge:{...spec.independentJudge, ...changed}}),
+      /Invalid rubric or independent judge/);
+  }
+  const partialJudge = { model: spec.independentJudge.model, prompt: spec.independentJudge.prompt,
+    findingsFormat: 'numbered-passages' };
+  assert.throws(() => createPromptQualityProtocol({ ...spec, independentJudge: partialJudge }), /Invalid rubric or independent judge/);
+  const legacy = createQualityFixture(null).spec;
+  assert.throws(() => createPromptQualityProtocol({ ...legacy, independentJudge:spec.independentJudge}),
+    /Invalid rubric or independent judge/);
+});
+
+test('saved Luna output limit settles and later numbered grades complete', async t => {
+  const input = setup(t, {fixedChecklist: true, numberedPassages: true});
+  const first = input.plan.calls[3].id;
+  const delivery = lunaCapDelivery('saved-luna-limit-receipt-fixture');
+  input.fixtures.set(first, delivery);
+  const report = await runPromptQualityRehearsal(input);
+  assert.deepEqual([report.providerCalls, report.fixtureDeliveries, report.observations.length], [0, 16, 4]);
+  const [truncated, ...later] = report.observations;
+  assert.equal(truncated.independentGrade, null);
+  assert.equal(truncated.independentGradeError, 'Independent grader output limit reached');
+  assert.equal(truncated.stages.independent.independentGradeError, truncated.independentGradeError);
+  assert.equal(truncated.stages.independent.output.bytes, 0);
+  assert.deepEqual(truncated.stages.independent.usage, {inputTokens: 9365, outputTokens: 8000});
+  const retained = fs.readFileSync(path.join(input.outputDirectory, 'evidence', truncated.stages.independent.response.sha256));
+  assert.deepEqual(retained, delivery.response);
+  assert.ok(later.every(row => row.independentGrade.accuracy === 1 && row.independentGrade.completeness === 1));
+  assert.ok(report.budget.attempts.every(attempt => attempt.status === 'settled'));
+  assert.equal(report.budget.attempts[3].actualMicrodollars, 10683);
+  assert.equal(report.evaluationPassed, false);
+});
+
+test('Luna output-limit accounting rejects invalid receipts and keeps legacy behavior', () => {
+  const { pricing } = createQualityFixture(null, { fixedChecklist: true, numberedPassages: true });
+  const call = { provider: 'openai', stage: 'independent', model: 'gpt-6-luna', pricing: pricing.independent,
+    findingsFormat: 'numbered-passages', reasoningEffort: 'low' };
+  const delivery = lunaCapDelivery('saved-luna-limit-receipt-fixture');
+  const edit = change => {
+    const body = JSON.parse(delivery.response);
+    change(body);
+    return {...delivery, response:Buffer.from(JSON.stringify(body))};
+  };
+  assert.equal(readQualityResponse(delivery, call).outputLimitReached, true);
+  for (const content of [null, ' \n', '{"v":']) {
+    const adjusted = readQualityResponse(edit(body => { body.choices[0].message.content = content; }), call);
+    assert.equal(adjusted.outputLimitReached, true);
+    assert.equal(adjusted.text, content ?? '');
+  }
+  for (const invalid of [
+    {...delivery, status:500}, {...delivery, requestId:''},
+    edit(body => { delete body.usage; }),
+    edit(body => { body.model = 'gpt-4o'; }),
+    edit(body => { body.service_tier = 'priority'; }),
+    edit(body => { body.choices[0].message.refusal = 'Refusal.'; }),
+    edit(body => { body.choices[0].finish_reason = 'content_filter'; }),
+    edit(body => { body.usage.completion_tokens++; body.usage.total_tokens++; }),
+    edit(body => { body.usage.completion_tokens--; body.usage.total_tokens--; body.usage.completion_tokens_details.reasoning_tokens--; }),
+    edit(body => { body.usage.prompt_tokens = 16_001; body.usage.total_tokens = 24_001; }),
+  ]) assert.throws(() => readQualityResponse(invalid, call));
+  assert.throws(() => readQualityResponse(delivery, {...call, findingsFormat: undefined}), /unsupported tier, refusal or output/);
+  assert.throws(() => readQualityResponse(delivery, {...call, stage: 'judge'}), /unsupported tier, refusal or output/);
+});
+
+test('a repeated capped Luna completion still halts', async t => {
+  const input = setup(t, {fixedChecklist: true, numberedPassages: true});
+  const calls = input.plan.calls.filter(call=> call.id.endsWith(':independent'));
+  input.fixtures.set(calls[0].id, lunaCapDelivery('first-length-fixture'));
+  input.fixtures.set(calls[1].id, lunaCapDelivery('second-length-fixture'));
+  await assert.rejects(runPromptQualityRehearsal(input), /Repeated provider receipt identity/);
+  const events = journalEvents(input);
+  assert.equal(events.filter(event => event.type === 'settle').length, 7);
+  assert.deepEqual(events.at(-1), {type: 'fail', id:calls[1].id});
 });
 
 test('v2 permits the optional heading once after all required headings', () => {
