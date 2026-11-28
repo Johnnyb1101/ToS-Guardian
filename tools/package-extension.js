@@ -1,6 +1,6 @@
 // TOS Guardian — release packager
 //
-// Copies ONLY the files the extension needs at runtime into a clean ./dist
+// Copies the extension runtime files and license notices into a clean ./dist
 // folder. Dev/test files (devtest.*, test.html, tests/, tools/, build logs)
 // are left behind, so they never ship to users.
 //
@@ -17,10 +17,11 @@ const path = require("path");
 const ROOT = path.resolve(__dirname, "..");
 const DIST = path.join(ROOT, "dist");
 
-// Every file the extension references at runtime (from manifest.json):
+// The package includes both license notices and the files used at runtime:
 // background service worker + the scripts it importScripts(), the content
 // scripts, the popup, the options page, and the icons.
 const RUNTIME_FILES = [
+  "LICENSE",
   "manifest.json",
   // background service worker + its imported modules
   "background.js",
@@ -66,7 +67,7 @@ function build() {
   }
 
   if (missing.length > 0) {
-    console.error("[package] ERROR — runtime files not found:", missing.join(", "));
+    console.error("[package] ERROR — package files not found:", missing.join(", "));
     process.exit(1);
   }
 
