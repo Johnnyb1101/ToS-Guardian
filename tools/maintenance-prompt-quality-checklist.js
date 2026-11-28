@@ -1,5 +1,6 @@
 'use strict';
 
+const { digest } = require('./final-corpus-lib');
 const { parseUnambiguousJson } = require('./maintenance-observed-live-transport');
 
 function check(condition, message) {
@@ -56,24 +57,39 @@ function checkFindingsShape(findings, sample) {
     findings.checkpoints.length === sample.checkpoints.size, 'Incomplete independent findings');
 }
 
+function normalizeClaimText(text) {
+  return text.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu, ' ').replace(/[.!?]+$/u, '');
+}
+
+function scoreFindings(findings, sample) {
+  const { claims, checkpoints } = findings;
+  const materialClaims = claims.filter(claim => claim.verdict !== 'silence').length;
+  return {
+    accuracy: materialClaims ? claims.filter(claim => claim.verdict === 'supported').length / materialClaims : 0,
+    completeness: checkpoints.filter(row => row.covered).length / sample.checkpoints.size,
+    fabrications: claims.filter(claim => claim.verdict === 'fabricated').length,
+    findings,
+  };
+}
+
+function checkClaimSource(verdict, sourceQuote, sourceText) {
+  const validSource = passage(sourceText, sourceQuote);
+  checkFindings(verdict === 'silence' ? sourceQuote === null :
+    validSource || (verdict === 'fabricated' && sourceQuote === null), 'Invalid independent claim source evidence');
+}
+
 function gradeResolvedFindings(findings, sample, summary) {
   checkFindingsShape(findings, sample);
   const seenQuotes = new Set();
-  let accurate = 0, materialClaims = 0, fabrications = 0, covered = 0;
   for (const [index, claim] of findings.claims.entries()) {
     checkFindings(exact(claim, ['id', 'analyzerQuote', 'verdict', 'sourceQuote']) && claim.id === 'c' + (index + 1) &&
       passage(summary, claim.analyzerQuote) && ['supported', 'silence', 'inaccurate', 'fabricated'].includes(claim.verdict),
     'Invalid independent claim ID, quote or verdict');
     // Normalization catches quote-equivalent duplicates. Semantic paraphrases require grader judgment.
-    const key = claim.analyzerQuote.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu, ' ').replace(/[.!?]+$/u, '');
+    const key = normalizeClaimText(claim.analyzerQuote);
     checkFindings(!seenQuotes.has(key), 'Repeated independent claim');
     seenQuotes.add(key);
-    const validSource = passage(sample.text, claim.sourceQuote);
-    checkFindings(claim.verdict === 'silence' ? claim.sourceQuote === null :
-      validSource || (claim.verdict === 'fabricated' && claim.sourceQuote === null), 'Invalid independent claim source evidence');
-    if (claim.verdict !== 'silence') materialClaims++;
-    if (claim.verdict === 'supported') accurate++;
-    if (claim.verdict === 'fabricated') fabrications++;
+    checkClaimSource(claim.verdict, claim.sourceQuote, sample.text);
   }
   const seenIds = new Set();
   for (const row of findings.checkpoints) {
@@ -82,10 +98,8 @@ function gradeResolvedFindings(findings, sample, summary) {
       typeof row.covered === 'boolean' && (row.covered ? passage(summary, row.analyzerQuote) : row.analyzerQuote === null),
     'Invalid independent checkpoint ID or evidence');
     seenIds.add(row.id);
-    if (row.covered) covered++;
   }
-  return { accuracy: materialClaims ? accurate / materialClaims : 0, completeness: covered / sample.checkpoints.size,
-    fabrications, findings };
+  return scoreFindings(findings, sample);
 }
 
 function gradeFindings(text, sample, summary) {
@@ -200,4 +214,60 @@ function gradeNumberedFindings(text, sample, summary) {
   return gradeResolvedFindings({ v: findings.v, claims, checkpoints }, sample, summary);
 }
 
-module.exports = { readChecklist, gradeFindings, makeGradingPassages, gradeNumberedFindings, GradingEvidenceError };
+function readClaimInventory(text, summarySha256, analyzerPassages) {
+  const inventory = parseUnambiguousJson(text);
+  check(exact(inventory, ['v', 'summarySha256', 'analyzerPassagesSha256', 'claims']) && inventory.v === 1 &&
+    inventory.summarySha256 === summarySha256 && inventory.analyzerPassagesSha256 === digest(analyzerPassages),
+  'Claim inventory does not bind the archived Analyzer output and passage anchors');
+  check(Array.isArray(inventory.claims) && inventory.claims.length > 0, 'Claim inventory must contain at least one reviewed claim');
+  const allowed = new Set(analyzerPassages.map(passage => passage.id));
+  const seen = new Set();
+  for (const [index, claim] of inventory.claims.entries()) {
+    check(exact(claim, ['id', 'proposition', 'analyzerPassages']) && claim.id === 'c' + (index + 1) &&
+      nonempty(claim.proposition), 'Invalid reviewed claim ID or proposition');
+    const key = normalizeClaimText(claim.proposition);
+    check(key.length > 0 && !seen.has(key), 'Repeated proposition in claim inventory');
+    seen.add(key);
+    const anchors = claim.analyzerPassages;
+    check(Array.isArray(anchors) && anchors.length > 0 && new Set(anchors).size === anchors.length &&
+      anchors.every(id => allowed.has(id)), 'Invalid Analyzer evidence in claim inventory');
+  }
+  return inventory;
+}
+
+function gradeClaimIdFindings(text, sample, review) {
+  const findings = parseFindings(text);
+  checkFindings(exact(findings, ['v', 'claims', 'checkpoints']) && findings.v === 3 &&
+    Array.isArray(findings.claims) && findings.claims.length === review.claims.length &&
+    Array.isArray(findings.checkpoints) && findings.checkpoints.length === sample.checkpoints.size,
+  'Incomplete claim-ID findings');
+  const source = new Map(review.sourcePassages.map(({ id, text }) => [id, text]));
+  const analyzer = new Map(review.analyzerPassages.map(passage => [passage.id, passage]));
+  const inventory = new Map(review.claims.map(claim => [claim.id, claim]));
+  const grades = new Map();
+  for (const row of findings.claims) {
+    checkFindings(exact(row, ['id', 'verdict', 'sourcePassage']) && inventory.has(row.id) && !grades.has(row.id) &&
+      ['supported', 'silence', 'inaccurate', 'fabricated'].includes(row.verdict), 'Invalid or repeated reviewed claim ID or verdict');
+    const sourceQuote = resolvePassage(source, row.sourcePassage, true);
+    checkClaimSource(row.verdict, sourceQuote, sample.text);
+    const claim = inventory.get(row.id);
+    grades.set(row.id, { id: row.id, proposition: claim.proposition,
+      analyzerEvidence: claim.analyzerPassages.map(id => ({ ...analyzer.get(id) })), verdict: row.verdict, sourceQuote });
+  }
+
+  const coverage = new Map();
+  for (const row of findings.checkpoints) {
+    checkFindings(exact(row, ['id', 'analyzerPassage']) && sample.checkpoints.has(row.id) && !coverage.has(row.id),
+      'Invalid or repeated independent checkpoint ID');
+    const analyzerQuote = resolvePassage(analyzer, row.analyzerPassage, true)?.text ?? null;
+    coverage.set(row.id, { id: row.id, analyzerQuote,
+      sourceQuote: sample.checkpoints.get(row.id).sourceQuote, covered: analyzerQuote !== null });
+  }
+  return scoreFindings({ v: 3,
+    claims: review.claims.map(claim => grades.get(claim.id)),
+    checkpoints: [...sample.checkpoints.keys()].map(id => coverage.get(id)),
+  }, sample);
+}
+
+module.exports = { readChecklist, gradeFindings, makeGradingPassages, gradeNumberedFindings,
+  readClaimInventory, gradeClaimIdFindings, GradingEvidenceError };
