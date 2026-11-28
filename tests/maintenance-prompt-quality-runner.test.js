@@ -9,10 +9,10 @@ const { test } = require('node:test');
 const C = require('../tools/final-corpus-lib');
 const F = require('../tools/maintenance-final-evidence');
 const { AUTHORIZATION_PURPOSE, checkAuthorization, strictCanonicalJson } = require('../tools/sites-lib');
-const { runBoundPromptQuality, runPromptQualityRehearsal } = require('../tools/maintenance-prompt-quality-runner');
-const { checkAnalyzerHeadings, readQualityResponse } = require('../tools/maintenance-prompt-quality-provider');
-const { createPromptQualityPlan } = require('../tools/maintenance-prompt-quality');
-const { gradeFindings } = require('../tools/maintenance-prompt-quality-checklist');
+const { runBoundPromptQuality, runPromptQualityRehearsal, prepareArchivedClaimReview } = require('../tools/maintenance-prompt-quality-runner');
+const { checkAnalyzerHeadings, readQualityResponse, independentRequest, validateQualityRequest, addAnalyzerHeadingContext } = require('../tools/maintenance-prompt-quality-provider');
+const { createPromptQualityPlan, createPromptQualityProtocol } = require('../tools/maintenance-prompt-quality');
+const { gradeFindings, makeGradingPassages } = require('../tools/maintenance-prompt-quality-checklist');
 const { createQualityFixture } = require('./maintenance-prompt-quality-fixtures');
 
 const HEADINGS = [
@@ -60,6 +60,14 @@ const FINDINGS = { v: 2, claims: CLAIMS, checkpoints: [
   { id: 'email', analyzerQuote: 'They collect email.', sourceQuote: 'collects an email address', covered: true },
 ] };
 
+function numberedFixtureFindings() {
+  const { analyzerPassages, sourcePassages } = makeGradingPassages('Our service collects an email address.', FIXED_SUMMARY);
+  const analyzerPassage = analyzerPassages.find(row => row.text.includes(CLAIMS[0].analyzerQuote)).id;
+  const sourcePassage = sourcePassages.find(row => row.text.includes(CLAIMS[0].sourceQuote)).id;
+  return { v: 2, claims: [{ id: 'c1', analyzerPassage, verdict: 'supported', sourcePassage }],
+    checkpoints: [{ id: 'email', analyzerPassage }] };
+}
+
 function setup(t, options) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tos-prompt-quality-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -79,7 +87,8 @@ function setup(t, options) {
     const [provider, arm, , , stage] = id.split(':');
     const responseId = id.replaceAll(':', '-');
     const summary = options?.fixedChecklist ? FIXED_SUMMARY : arm === 'baseline' ? MISSING : COMPLETE;
-    const grade = options?.fixedChecklist ? JSON.stringify(FINDINGS) : GRADE;
+    const grade = options?.fixedChecklist
+      ? JSON.stringify(options.numberedPassages ? numberedFixtureFindings() : FINDINGS) : GRADE;
     const content = stage === 'analyzer' ? summary : stage === 'independent' ? grade : 'Fixture stage output.';
     const responseModel = stage === 'independent' ? pricing.independent.responseModel : pricing[provider][stage].responseModel;
     const body = provider === 'anthropic' && stage !== 'independent' ? {
@@ -246,6 +255,112 @@ test('invalid legacy grades still halt after settlement', async t => {
   await assert.rejects(runPromptQualityRehearsal(input), /Independent grade is incomplete or invalid/);
   assert.equal(journalEvents(input).filter(event => event.type === 'settle').length, 4);
   assert.equal(fs.existsSync(path.join(input.outputDirectory, 'prompt-quality-run.json')), false);
+});
+
+function lunaCapDelivery(requestId) {
+  // The retained OSM candidate response with its transient provider identifiers removed.
+  const response = {
+    id: 'saved-luna-length-fixture', object: 'chat.completion', model: 'gpt-6-luna', service_tier: 'default',
+    choices: [{ index: 0, finish_reason: 'length',
+      message: { role: 'assistant', content: '', refusal: null, annotations: [] } }],
+    usage: { prompt_tokens: 9365, completion_tokens: 8000, total_tokens: 17365,
+      prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 9362, audio_tokens: 0 },
+      completion_tokens_details: { reasoning_tokens: 8000, audio_tokens: 0,
+        accepted_prediction_tokens: 0, rejected_prediction_tokens: 0 } },
+  };
+  return { status: 200, requestId, response: Buffer.from(JSON.stringify(response)) };
+}
+
+test('numbered Luna mode is bound by the fixed-checklist protocol and request', () => {
+  const { spec, protocol, pricing } = createQualityFixture(null, { fixedChecklist: true, numberedPassages: true });
+  assert.equal(protocol.independentJudge.reasoningEffort, 'low');
+  const call = { provider: 'openai', stage: 'independent', model: 'gpt-6-luna', pricing: pricing.independent,
+    findingsFormat: 'numbered-passages', reasoningEffort: 'low' };
+  const built = independentRequest(call.model, pricing.independent.maxOutputTokens, 'Grade.', 'Source.', 'Rubric.',
+    '**Analyzer.**', '{}', protocol.independentJudge);
+  const shaped = JSON.parse(validateQualityRequest(built, call).bytes);
+  assert.equal(shaped.reasoning_effort, 'low');
+  assert.deepEqual(JSON.parse(shaped.messages[1].content), {
+    ...makeGradingPassages('Source.', '**Analyzer.**'), rubric: 'Rubric.', checklist: '{}',
+  });
+  assert.throws(() => validateQualityRequest(built, {...call, findingsFormat: undefined}), /Unexpected evaluation request/);
+  built.body = JSON.stringify({ ...shaped, reasoning_effort: 'medium' });
+  assert.throws(() => validateQualityRequest(built, call), /Unexpected evaluation request/);
+  for (const changed of [
+    { findingsFormat: 'unknown' }, { reasoningEffort: 'medium' }, { model: 'another-model' },
+  ]) {
+    assert.throws(() => createPromptQualityProtocol({ ...spec, independentJudge:{...spec.independentJudge, ...changed}}),
+      /Invalid rubric or independent judge/);
+  }
+  const partialJudge = { model: spec.independentJudge.model, prompt: spec.independentJudge.prompt,
+    findingsFormat: 'numbered-passages' };
+  assert.throws(() => createPromptQualityProtocol({ ...spec, independentJudge: partialJudge }), /Invalid rubric or independent judge/);
+  const legacy = createQualityFixture(null).spec;
+  assert.throws(() => createPromptQualityProtocol({ ...legacy, independentJudge:spec.independentJudge}),
+    /Invalid rubric or independent judge/);
+});
+
+test('saved Luna output limit settles and later numbered grades complete', async t => {
+  const input = setup(t, {fixedChecklist: true, numberedPassages: true});
+  const first = input.plan.calls[3].id;
+  const delivery = lunaCapDelivery('saved-luna-limit-receipt-fixture');
+  input.fixtures.set(first, delivery);
+  const report = await runPromptQualityRehearsal(input);
+  assert.deepEqual([report.providerCalls, report.fixtureDeliveries, report.observations.length], [0, 16, 4]);
+  const [truncated, ...later] = report.observations;
+  assert.equal(truncated.independentGrade, null);
+  assert.equal(truncated.independentGradeError, 'Independent grader output limit reached');
+  assert.equal(truncated.stages.independent.independentGradeError, truncated.independentGradeError);
+  assert.equal(truncated.stages.independent.output.bytes, 0);
+  assert.deepEqual(truncated.stages.independent.usage, {inputTokens: 9365, outputTokens: 8000});
+  const retained = fs.readFileSync(path.join(input.outputDirectory, 'evidence', truncated.stages.independent.response.sha256));
+  assert.deepEqual(retained, delivery.response);
+  assert.ok(later.every(row => row.independentGrade.accuracy === 1 && row.independentGrade.completeness === 1));
+  assert.ok(report.budget.attempts.every(attempt => attempt.status === 'settled'));
+  assert.equal(report.budget.attempts[3].actualMicrodollars, 10683);
+  assert.equal(report.evaluationPassed, false);
+});
+
+test('Luna output-limit accounting rejects invalid receipts and keeps legacy behavior', () => {
+  const { pricing } = createQualityFixture(null, { fixedChecklist: true, numberedPassages: true });
+  const call = { provider: 'openai', stage: 'independent', model: 'gpt-6-luna', pricing: pricing.independent,
+    findingsFormat: 'numbered-passages', reasoningEffort: 'low' };
+  const delivery = lunaCapDelivery('saved-luna-limit-receipt-fixture');
+  const edit = change => {
+    const body = JSON.parse(delivery.response);
+    change(body);
+    return {...delivery, response:Buffer.from(JSON.stringify(body))};
+  };
+  assert.equal(readQualityResponse(delivery, call).outputLimitReached, true);
+  for (const content of [null, ' \n', '{"v":']) {
+    const adjusted = readQualityResponse(edit(body => { body.choices[0].message.content = content; }), call);
+    assert.equal(adjusted.outputLimitReached, true);
+    assert.equal(adjusted.text, content ?? '');
+  }
+  for (const invalid of [
+    {...delivery, status:500}, {...delivery, requestId:''},
+    edit(body => { delete body.usage; }),
+    edit(body => { body.model = 'gpt-4o'; }),
+    edit(body => { body.service_tier = 'priority'; }),
+    edit(body => { body.choices[0].message.refusal = 'Refusal.'; }),
+    edit(body => { body.choices[0].finish_reason = 'content_filter'; }),
+    edit(body => { body.usage.completion_tokens++; body.usage.total_tokens++; }),
+    edit(body => { body.usage.completion_tokens--; body.usage.total_tokens--; body.usage.completion_tokens_details.reasoning_tokens--; }),
+    edit(body => { body.usage.prompt_tokens = 16_001; body.usage.total_tokens = 24_001; }),
+  ]) assert.throws(() => readQualityResponse(invalid, call));
+  assert.throws(() => readQualityResponse(delivery, {...call, findingsFormat: undefined}), /unsupported tier, refusal or output/);
+  assert.throws(() => readQualityResponse(delivery, {...call, stage: 'judge'}), /unsupported tier, refusal or output/);
+});
+
+test('a repeated capped Luna completion still halts', async t => {
+  const input = setup(t, {fixedChecklist: true, numberedPassages: true});
+  const calls = input.plan.calls.filter(call=> call.id.endsWith(':independent'));
+  input.fixtures.set(calls[0].id, lunaCapDelivery('first-length-fixture'));
+  input.fixtures.set(calls[1].id, lunaCapDelivery('second-length-fixture'));
+  await assert.rejects(runPromptQualityRehearsal(input), /Repeated provider receipt identity/);
+  const events = journalEvents(input);
+  assert.equal(events.filter(event => event.type === 'settle').length, 7);
+  assert.deepEqual(events.at(-1), {type: 'fail', id:calls[1].id});
 });
 
 test('v2 permits the optional heading once after all required headings', () => {
@@ -716,4 +831,142 @@ test('unsupported tiers, refusals, duplicate JSON fields and premium cache write
   assert.throws(() => verify(JSON.stringify({ ...response, usage: { ...response.usage,
     prompt_tokens_details: { cache_write_tokens: 1 } } })), /cache write/);
   assert.throws(() => verify(JSON.stringify(response).replace('"service_tier":', '"service_tier":"default","service_tier":')), /Duplicate JSON/);
+});
+
+function archivedClaimReviewFixture(t) {
+  const { plan, attachments } = setup(t, { fixedChecklist: true, numberedPassages: true });
+  const sample = plan.protocol.corpus.samples[0];
+  const summary = [
+    '🧭 BOTTOM LINE', 'They collect email and never sell it.',
+    '🔴 OPT-OUT RIGHTS', 'Not covered in this document.',
+    '🟢 DATA DELETION RIGHTS', 'Not covered in this document.',
+  ].join('\n');
+  const summaryBytes = Buffer.from(summary);
+  const analyzerOutput = { sha256: C.hashText(summary), bytes: summaryBytes.length };
+  attachments.set(analyzerOutput.sha256, summaryBytes);
+  const source = attachments.get(sample.source.sha256).toString('utf8');
+  const { analyzerPassages, sourcePassages } = makeGradingPassages(source, summary);
+  const [compound, optOut, deletion] = analyzerPassages.filter(row => !/^(🧭|🔴|🟢)/u.test(row.text));
+  const sourceId = sourcePassages.find(row => row.text.includes('collects an email address')).id;
+  const log = { sha256: C.hashText('Archived observation fixture'), bytes: 28 };
+  const report = C.seal({ kind: 'maintenance-prompt-quality-run-report', origin: 'captured-runtime',
+    planHash: plan.hash, protocolHash: plan.protocol.hash,
+    observations: [{ origin: 'captured-runtime', sampleId: sample.id, log,
+      checklist: sample.checklist, stages: { analyzer: { output: analyzerOutput } } }],
+  });
+  const inventory = { v: 1, summarySha256: analyzerOutput.sha256,
+    analyzerPassagesSha256: C.digest(addAnalyzerHeadingContext(analyzerPassages)), claims: [
+    { id: 'c1', proposition: 'They collect email.', analyzerPassages: [compound.id] },
+    { id: 'c2', proposition: 'They never sell email.', analyzerPassages: [compound.id] },
+    { id: 'c3', proposition: 'This document does not cover opt-out rights.', analyzerPassages: [optOut.id] },
+    { id: 'c4', proposition: 'This document does not cover data deletion.', analyzerPassages: [deletion.id] },
+  ] };
+  function prepare(replacement = inventory, overrides = {}) {
+    const json = JSON.stringify(replacement);
+    return prepareArchivedClaimReview({ plan, approvedPlanHash: plan.hash,
+      report, archivedReportHash: report.hash, observationLogHash: log.sha256,
+      attachments, inventoryBytes: Buffer.from(json), reviewedInventorySha256: C.hashText(json), ...overrides });
+  }
+  const findings = { v: 3, claims: [
+    { id: 'c1', verdict: 'supported', sourcePassage: sourceId },
+    { id: 'c2', verdict: 'fabricated', sourcePassage: null },
+    { id: 'c3', verdict: 'silence', sourcePassage: null },
+    { id: 'c4', verdict: 'inaccurate', sourcePassage: sourceId },
+  ], checkpoints: [{ id: 'email', analyzerPassage: compound.id }] };
+  function response(review, reply = findings, { finish = 'stop', completionTokens = 20 } = {}) {
+    const content = finish === 'length' ? null : JSON.stringify(reply);
+    const body = { id: 'claim-review-fixture', object: 'chat.completion', model: 'gpt-6-luna', service_tier: 'default',
+      choices: [{ index: 0, finish_reason: finish, message: { role: 'assistant', content } }],
+      usage: { prompt_tokens: 10, completion_tokens: completionTokens, total_tokens: 10 + completionTokens } };
+    const delivery = { status: 200, requestId: 'claim-review-request-fixture', response: Buffer.from(JSON.stringify(body)) };
+    const archivedCaptureHash = C.digest({ kind: 'archived-claim-review-capture', requestSha256: review.requestSha256,
+      responseSha256: C.hashText(delivery.response.toString('utf8')), status: delivery.status, requestId: delivery.requestId });
+    return { archivedCaptureHash, delivery };
+  }
+  return { plan, attachments, analyzerOutput, report, inventory, findings, prepare, response, compound, optOut, deletion };
+}
+
+test('archived claim-ID review keeps distinct verdicts for the same span and for repeated section text', t => {
+  const f = archivedClaimReviewFixture(t);
+  const review = f.prepare();
+  const body = JSON.parse(review.request.body);
+  const user = JSON.parse(body.messages[1].content);
+  assert.equal(body.model, 'gpt-6-luna');
+  assert.equal(body.reasoning_effort, 'low');
+  assert.equal(body.max_completion_tokens, f.plan.pricing.independent.maxOutputTokens);
+  assert.deepEqual(user.claims, f.inventory.claims);
+  assert.equal(Object.hasOwn(user.claims[0], 'start'), false);
+  assert.equal(user.analyzerPassages.find(p => p.id === f.optOut.id).heading, '🔴 OPT-OUT RIGHTS');
+  assert.equal(user.analyzerPassages.find(p => p.id === f.deletion.id).heading, '🟢 DATA DELETION RIGHTS');
+
+  const reordered = structuredClone(f.findings);
+  reordered.claims.reverse();
+  const receipt = f.response(review, reordered);
+  const result = review.gradeCapturedResponse(receipt);
+  assert.equal(result.inventorySha256, C.hashText(JSON.stringify(f.inventory)));
+  assert.equal(result.requestSha256, C.hashText(review.request.body));
+  assert.equal(result.responseSha256, C.hashText(receipt.delivery.response.toString('utf8')));
+  const grade = result.independentGrade;
+  assert.equal(grade.accuracy, 1 / 3);
+  assert.equal(grade.completeness, 1);
+  assert.equal(grade.fabrications, 1);
+  assert.deepEqual(grade.findings.claims.map(claim => claim.id), ['c1', 'c2', 'c3', 'c4']);
+  assert.deepEqual(grade.findings.claims[0].analyzerEvidence, grade.findings.claims[1].analyzerEvidence);
+  assert.equal(grade.findings.claims[2].analyzerEvidence[0].text.trim(), grade.findings.claims[3].analyzerEvidence[0].text.trim());
+  assert.notEqual(grade.findings.claims[2].analyzerEvidence[0].heading, grade.findings.claims[3].analyzerEvidence[0].heading);
+  grade.findings.claims[0].analyzerEvidence[0].text = 'Changed by a caller';
+  assert.equal(review.gradeCapturedResponse(receipt).independentGrade.findings.claims[0].analyzerEvidence[0].text, f.compound.text);
+});
+
+test('archived claim-ID review binds the archived summary and the separately reviewed inventory', t => {
+  const f = archivedClaimReviewFixture(t);
+  const wrongHash = C.hashText('wrong');
+  assert.throws(() => f.prepare(f.inventory, { reviewedInventorySha256: wrongHash }), /Reviewed claim inventory SHA-256/);
+  assert.throws(() => f.prepare(f.inventory, { archivedReportHash: wrongHash }), /Verified captured evaluation report/);
+  assert.throws(() => f.prepare(f.inventory, { observationLogHash: wrongHash }), /Unique captured Analyzer observation/);
+  assert.throws(() => f.prepare({ ...f.inventory, summarySha256: wrongHash }), /does not bind the archived Analyzer/);
+  assert.throws(() => f.prepare({ ...f.inventory, analyzerPassagesSha256: wrongHash }), /passage anchors/);
+  assert.throws(() => f.prepare({ ...f.inventory, claims: [] }), /at least one reviewed claim/);
+  const repeat = structuredClone(f.inventory);
+  repeat.claims[1].proposition = repeat.claims[0].proposition.toUpperCase() + '!';
+  assert.throws(() => f.prepare(repeat), /Repeated proposition/);
+  const invented = structuredClone(f.inventory);
+  invented.claims[0].analyzerPassages = ['a999'];
+  assert.throws(() => f.prepare(invented), /Invalid Analyzer evidence/);
+  const changed = new Map(f.attachments).set(f.analyzerOutput.sha256, Buffer.alloc(f.analyzerOutput.bytes));
+  assert.throws(() => f.prepare(f.inventory, { attachments: changed }), /archived Analyzer output: changed bytes/);
+  const review = f.prepare();
+  const receipt = f.response(review);
+  assert.throws(() => review.gradeCapturedResponse({ ...receipt, archivedCaptureHash: wrongHash }), /does not match the prepared request and response/);
+  const changedReply = structuredClone(f.findings);
+  changedReply.claims[1].verdict = 'silence';
+  assert.throws(() => review.gradeCapturedResponse({ ...receipt, delivery: f.response(review, changedReply).delivery }),
+    /does not match the prepared request and response/);
+});
+
+test('archived claim-ID review preserves malformed grades as ungraded with the captured usage', t => {
+  const f = archivedClaimReviewFixture(t);
+  const review = f.prepare();
+  for (const [change, message] of [
+    [reply => { reply.v = 2; }, /Incomplete claim-ID findings/],
+    [reply => { reply.claims.pop(); }, /Incomplete claim-ID findings/],
+    [reply => { reply.claims[1].id = 'c5'; }, /Invalid or repeated reviewed claim ID/],
+    [reply => { reply.claims[1].id = 'c1'; }, /Invalid or repeated reviewed claim ID/],
+    [reply => { reply.claims[0].sourcePassage = f.compound.id; }, /Invalid independent evidence passage ID/],
+    [reply => { reply.claims[0].sourcePassage = null; }, /Invalid independent claim source evidence/],
+    [reply => { reply.claims[0].analyzerPassage = { id: f.compound.id, start: 136, end: 164 }; }, /Invalid or repeated reviewed claim ID/],
+    [reply => { reply.checkpoints[0].analyzerPassage = 'a999'; }, /Invalid independent evidence passage ID/],
+  ]) {
+    const invalid = structuredClone(f.findings);
+    change(invalid);
+    const result = review.gradeCapturedResponse(f.response(review, invalid));
+    assert.equal(result.independentGrade, null);
+    assert.match(result.independentGradeError, message);
+    assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 20 });
+  }
+  const completionTokens = f.plan.pricing.independent.maxOutputTokens;
+  const limit = review.gradeCapturedResponse(f.response(review, f.findings, { finish: 'length', completionTokens }));
+  assert.equal(limit.independentGrade, null);
+  assert.equal(limit.independentGradeError, 'Independent grader output limit reached');
+  assert.equal(limit.usage.outputTokens, completionTokens);
 });
