@@ -19,12 +19,13 @@ const ROUTES = Object.freeze({
 });
 
 function parseUnambiguousJson(text) {
+  if (typeof text !== 'string') throw new SyntaxError('Invalid JSON');
   let value;
   try {
-    if (typeof text !== 'string') throw new Error();
     value = JSON.parse(text);
-  } catch {
-    throw new Error('Invalid JSON');
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new SyntaxError('Invalid JSON');
   }
 
   // With syntax already validated, a string followed by a colon is an
@@ -41,7 +42,7 @@ function parseUnambiguousJson(text) {
       if (!colon.test(text)) continue;
       const key = JSON.parse(token);
       const keys = objects[objects.length - 1];
-      if (keys.has(key)) throw new Error('Duplicate JSON member');
+      if (keys.has(key)) throw new SyntaxError('Duplicate JSON member');
       keys.add(key);
     }
   }
