@@ -1,0 +1,29 @@
+{
+  "offlineComparisonHash": "50230ba4c11312b9c218bc03556bb6491092e26ba6ed6a49931921e6c1a48aa1",
+  "builds": {
+    "baseline": {
+      "commit": "e3210fecf6b9debab96f99db5c3819dcfab11ac6",
+      "artifact": {
+        "bytes": 267008000,
+        "manifestDigest": "sha256:75c56877379e1464555dcdc9010588fb944fad34877e73360f8539f0cb32fa85",
+        "sha256": "2bc9afbcf0f04786906368286908471ad3d14f6d96576e818ce7b4cd4c925261"
+      },
+      "configHash": "3c067f0712ec229d42cc695aed6bff5d3c7c2d8bcaa86a7ad2fa1d3c37861878",
+      "analyzer": "e8b97fc087b8a6ba3e83f8b17fa7aabfccc3a5f51dffa7e1f881e868a1b89907",
+      "promptComposition": "5747402a6cb569ee988b098b3cdfb05f2968a485052e92bde07a2078d3624359",
+      "serverPipeline": "dcccbc1552e36372e316b58e2f35a389e1a9a7ad7ead6f7df7cf67b2d540bddd"
+    },
+    "candidate": {
+      "commit": "6f40c590abdb240f08286a89608a7f0594e09be1",
+      "artifact": {
+        "bytes": 267018240,
+        "manifestDigest": "sha256:074bcafca59bb3661e5e57d4e721e93ad4e6a537a06d967800099d455eab6768",
+        "sha256": "d5c1490ff3e42bcf414143ba1dc6f0092fb14f823e956f6a3e7669a15507bb44"
+      },
+      "configHash": "0cfeddc630e5b126917d8dd90ec877849489137f4dcc3e850acfce7629a04682",
+      "analyzer": "b3e2a55e6d25b9ff18228d004f9fe50bcf9e543777d01ce864593a710feaea19",
+      "promptComposition": "44cfbe8958134e19870202d21a69a53c61fa3bc7a00525661b86f6b31eabea6f",
+      "serverPipeline": "8a47ba725d0fd04f40049b1ddc0918d7002c2f3e2b713e3e99f492b1e48e1b0d"
+    }
+  }
+}
