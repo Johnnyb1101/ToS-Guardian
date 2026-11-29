@@ -1,0 +1,151 @@
+{
+  "offlineComparisonHash": "a89a91c18e2f0444db060383a9e8b8729d4a73921c5a18a9561654d48abec538",
+  "builds": {
+    "baseline": {
+      "artifact": {
+        "bytes": 266987520,
+        "manifestDigest": "sha256:49313ce37edaf27c893f7c00e33668ab24ad0b2126d182fa57d1ac053378b93a",
+        "sha256": "92ffd1300ad4b98487afea999604990b69133b8aa0732a8b62f17d32956f6a6c"
+      },
+      "commit": "0347e313748ca0864ae36b0aad3282e039f2611a",
+      "release": {
+        "config": {
+          "lessons": [],
+          "policy": {
+            "cache": {
+              "shared": "disabled"
+            },
+            "limits": {
+              "analyzerSourceChars": 100000,
+              "completionTokens": 2400,
+              "criticSourceChars": 100000,
+              "criticSummaryChars": 30000,
+              "juryCompletionTokens": 8000,
+              "maxLessonsPerTarget": 12
+            },
+            "models": {
+              "anthropic": {
+                "default": "claude-sonnet-4-6",
+                "escalated": "claude-opus-4-8",
+                "jury": "claude-opus-5"
+              },
+              "openai": {
+                "default": "gpt-4o-mini",
+                "escalated": "gpt-4o",
+                "jury": "gpt-4o"
+              }
+            },
+            "promptHashes": {
+              "analyzer": "b3f91f89df64b658f1e68d01ad54e17e2ca6a9944bf68160ff2d013cf8228664",
+              "critic": "d76ac0d64a5330b288c4baaf0371f8b5ee757758efa0adcc48710662d9eb8319",
+              "jury": "47c5056abd7ce9fb60875dbe24098e73973abf8ee90baaf038a50c11d273fc81"
+            },
+            "rubricHash": "6e0687ecfef477e4532265d86564340bf84333d21b68205d9803d68345dbeee1",
+            "selection": {
+              "canary": "whole-release-only",
+              "order": "explicit",
+              "overflow": "reject",
+              "scope": "all-or-document-type"
+            },
+            "versions": {
+              "baselineSchema": "bad19ae54be34222c66ed9e6db976cdf18b1cdf972e2e0941ec69eabbb97f550",
+              "classifier": "9ac07ed43ca20627c1ab75fd8545a02408e4c19add29f1fb53d97ba9f8598758",
+              "escalation": "0413aa19ffcde134fe361520eb4223d6b2bd8170873e328f5b1d121494089130",
+              "evaluator": "a89128971c43972f9d79fcbd353f1c4f44d1d7dcfae3b09efd1946626a3c3d6a",
+              "excerpt": "a89128971c43972f9d79fcbd353f1c4f44d1d7dcfae3b09efd1946626a3c3d6a",
+              "migrationManifest": "b65ee69e82915b69ac3593ef3d95160a49e59a5a6604f9468ce0e17856948813",
+              "pipeline": "a89128971c43972f9d79fcbd353f1c4f44d1d7dcfae3b09efd1946626a3c3d6a",
+              "promptComposition": "3d825f277caa1a3573b35e42e492cbb335a91b005eab452b4122781cb6a6b73e",
+              "resolver": "07c2982fe544b193ba5b645208470a60b7488f08876823b37bc699fad145918b",
+              "serverPipeline": "dc01e76600e0dab933f68122e3234d1c4bab2aa5a1ebf23b7fd6c1d9ef757222",
+              "siteLookup": "8618843323a607f6e96380edf3342c9e5b6dcb471766a88974bb64e8ecfbaa55",
+              "storageSchema": "0812236bcd93bacaffa5699b90905ba65f32298a5e83d144b7ed449bb36aba59"
+            }
+          },
+          "sites": []
+        },
+        "configHash": "1ae951683cb4575415dab18c1327dcec53648ccd30a4a5bf6817189a8203de98",
+        "v": 2
+      },
+      "runtime": {
+        "arch": "x64",
+        "node": "v22.23.3",
+        "npm": "10.9.9",
+        "platform": "linux"
+      }
+    },
+    "candidate": {
+      "artifact": {
+        "bytes": 266997760,
+        "manifestDigest": "sha256:13e4a7ceb28592e68a7fecdc13450a8f5155960360f1d67c12aec8a903a7a6af",
+        "sha256": "9713b703a3cb3b9d8c385f6a57c4453892d1983ae5f32d162f3b1b374a02250b"
+      },
+      "commit": "904bf1d507744d6b44a8eb1868bf96e3e46d9bf8",
+      "release": {
+        "config": {
+          "lessons": [],
+          "policy": {
+            "cache": {
+              "shared": "disabled"
+            },
+            "limits": {
+              "analyzerSourceChars": 100000,
+              "completionTokens": 2400,
+              "criticSourceChars": 100000,
+              "criticSummaryChars": 30000,
+              "juryCompletionTokens": 8000,
+              "maxLessonsPerTarget": 12
+            },
+            "models": {
+              "anthropic": {
+                "default": "claude-sonnet-4-6",
+                "escalated": "claude-opus-4-8",
+                "jury": "claude-opus-5"
+              },
+              "openai": {
+                "default": "gpt-4o-mini",
+                "escalated": "gpt-4o",
+                "jury": "gpt-4o"
+              }
+            },
+            "promptHashes": {
+              "analyzer": "6d2176811984e395686aa14f42bc997b2886143a3fea58c9d7445c9b82f517b9",
+              "critic": "d76ac0d64a5330b288c4baaf0371f8b5ee757758efa0adcc48710662d9eb8319",
+              "jury": "47c5056abd7ce9fb60875dbe24098e73973abf8ee90baaf038a50c11d273fc81"
+            },
+            "rubricHash": "6e0687ecfef477e4532265d86564340bf84333d21b68205d9803d68345dbeee1",
+            "selection": {
+              "canary": "whole-release-only",
+              "order": "explicit",
+              "overflow": "reject",
+              "scope": "all-or-document-type"
+            },
+            "versions": {
+              "baselineSchema": "bad19ae54be34222c66ed9e6db976cdf18b1cdf972e2e0941ec69eabbb97f550",
+              "classifier": "9ac07ed43ca20627c1ab75fd8545a02408e4c19add29f1fb53d97ba9f8598758",
+              "escalation": "0413aa19ffcde134fe361520eb4223d6b2bd8170873e328f5b1d121494089130",
+              "evaluator": "a89128971c43972f9d79fcbd353f1c4f44d1d7dcfae3b09efd1946626a3c3d6a",
+              "excerpt": "a89128971c43972f9d79fcbd353f1c4f44d1d7dcfae3b09efd1946626a3c3d6a",
+              "migrationManifest": "b65ee69e82915b69ac3593ef3d95160a49e59a5a6604f9468ce0e17856948813",
+              "pipeline": "a89128971c43972f9d79fcbd353f1c4f44d1d7dcfae3b09efd1946626a3c3d6a",
+              "promptComposition": "74aad23c2983068fcd2ade8761d8e08c74455f625080a367e048d8bd11b70bb1",
+              "resolver": "07c2982fe544b193ba5b645208470a60b7488f08876823b37bc699fad145918b",
+              "serverPipeline": "af60c6c4b8d0a2e00a5a97e9199b7aa18bb6bb0b783336e64c6614d13808f389",
+              "siteLookup": "8618843323a607f6e96380edf3342c9e5b6dcb471766a88974bb64e8ecfbaa55",
+              "storageSchema": "0812236bcd93bacaffa5699b90905ba65f32298a5e83d144b7ed449bb36aba59"
+            }
+          },
+          "sites": []
+        },
+        "configHash": "cc5c5402155dfe69e2476d5028eb958a380b44ac41e039c72869d7522b80e555",
+        "v": 2
+      },
+      "runtime": {
+        "arch": "x64",
+        "node": "v22.23.3",
+        "npm": "10.9.9",
+        "platform": "linux"
+      }
+    }
+  }
+}

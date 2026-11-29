@@ -13,8 +13,8 @@ const { sameLocalDirectory } = require('./maintenance-dependency-smoke-approval'
 const { openObservedBudget } = require('./maintenance-observed-budget');
 const { isApprovedPromptQualityExecution, promptQualityLiveJournalDirectory } = require('./maintenance-prompt-quality-live');
 const {
-  STAGES, ANTHROPIC_FULL_CONTEXT_TOKENS, validatePromptQualityPlan, verifyPromptQualityPreregistration,
-  readQualityAttachment, promptQualityCallId,
+  promptQualityCaptureStages, ANTHROPIC_FULL_CONTEXT_TOKENS, validatePromptQualityPlan, verifyPromptQualityPreregistration,
+  readQualityAttachment, promptQualityCallId, validateArchivedPromptQualityPlan,
 } = require('./maintenance-prompt-quality');
 const {
   independentRequest, validateQualityRequest, readQualityResponse, readIndependentGrade, checkAnalyzerHeadings,
@@ -152,6 +152,8 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
     typeof shapeRequest === 'function' && typeof replayResponse === 'function', 'Trusted evaluation executor required');
   verifyPromptQualityPreregistration({ protocol, preregistration, reviewerRegistry, attachments, now });
   const sources = readSources(protocol, attachments);
+  const captureStages = promptQualityCaptureStages(protocol);
+  const deferred = protocol.independentJudge.findingsFormat === 'claim-ids';
   const rubric = inputText(attachments, protocol.rubric, 'rubric');
   const judgePrompt = inputText(attachments, protocol.independentJudge.prompt, 'independent judge prompt');
   const output = await verifyArchives(protocol.builds, archiveLocations, outputDirectory, bound.journalDirectory, live);
@@ -173,8 +175,8 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
       const build = protocol.builds[run.arm];
       const buildHash = C.digest(build);
       const stages = {};
-      let summary, headingCheck, independentGrade, independentGradeError;
-      for (const stage of STAGES) {
+      let summary, headingCheck, independentGrade = null, independentGradeError;
+      for (const stage of captureStages) {
         const call = callScope(run, stage, build, protocol, bound.pricing);
         const id = promptQualityCallId(run, stage);
         const request = stage === 'independent'
@@ -286,6 +288,7 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
     const report = C.seal({
       v: protocol.v, kind: 'maintenance-prompt-quality-run-report', phase: 'prompt-quality-evaluation',
       diagnosticOnly: true, promotionEligible: false, evaluationPassed: false,
+      ...(deferred && { gradingStatus: 'awaiting-reviewed-claims' }),
       origin, planHash: bound.hash, protocolHash: protocol.hash,
       providerCalls: live ? deliveries : 0, fixtureDeliveries: live ? 0 : deliveries,
       ...(protocol.anthropicInputCheck && { inputChecks }),
@@ -310,19 +313,42 @@ function runPromptQualityRehearsal(input) {
   });
 }
 
+function verifyDeferredCapture(report, plan) {
+  const stages = promptQualityCaptureStages(plan.protocol);
+  requireThat(plan.protocol.mode === 'observed' && report.v === 2 && report.gradingStatus === 'awaiting-reviewed-claims' &&
+    report.evaluationPassed === false && report.diagnosticOnly === true && report.promotionEligible === false &&
+    report.observations.length === plan.runs.length && report.providerCalls === plan.calls.length &&
+    report.fixtureDeliveries === 0 && report.budget?.halted === false &&
+    report.budget.attempts?.length === plan.calls.length, 'Complete deferred capture required');
+  for (const [index, run] of plan.runs.entries()) {
+    const { log, ...row } = report.observations[index];
+    requireThat(Object.keys(run).every(key => row[key] === run[key]) && row.origin === 'captured-runtime' &&
+      row.buildHash === C.digest(plan.protocol.builds[run.arm]) && row.independentGrade === null &&
+      log?.sha256 === C.digest(row) && row.stages && Object.keys(row.stages).length === stages.length,
+    'Deferred capture observation differs from the approved run');
+    for (const [offset, stage] of stages.entries()) {
+      const attempt = report.budget.attempts[index * stages.length + offset];
+      requireThat(C.isHash(row.stages[stage]?.request?.sha256) && attempt?.status === 'settled' &&
+        attempt.id === promptQualityCallId(run, stage) && attempt.requestHash === row.stages[stage].request.sha256,
+      'Deferred capture requires settled pipeline calls');
+    }
+  }
+}
+
 // Archived claim review prepares request bytes and scores an already captured
 // receipt. It does not open credentials, a transport, or an evaluation journal.
 function prepareArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, observationLogHash,
   attachments, inventoryBytes, reviewedInventorySha256 }) {
-  const bound = validatePromptQualityPlan(plan, approvedPlanHash);
+  const bound = validateArchivedPromptQualityPlan(plan, approvedPlanHash);
   const { protocol } = bound;
   requireThat(protocol.v === 2 && protocol.independentJudge.model === 'gpt-6-luna' &&
-    protocol.independentJudge.findingsFormat === 'numbered-passages' && protocol.independentJudge.reasoningEffort === 'low',
-  'Archived claim review requires a fixed-checklist numbered Luna plan');
+    ['numbered-passages', 'claim-ids'].includes(protocol.independentJudge.findingsFormat) && protocol.independentJudge.reasoningEffort === 'low',
+  'Archived claim review requires a fixed-checklist Luna plan with passage evidence');
   requireThat(C.isHash(archivedReportHash) && report?.hash === archivedReportHash &&
     C.bodyHash(report) === archivedReportHash && report.kind === 'maintenance-prompt-quality-run-report' &&
     report.origin === 'captured-runtime' && report.planHash === bound.hash && report.protocolHash === protocol.hash &&
     Array.isArray(report.observations), 'Verified captured evaluation report required');
+  if (protocol.independentJudge.findingsFormat === 'claim-ids') verifyDeferredCapture(report, bound);
   const matches = report.observations.filter(row => row.log?.sha256 === observationLogHash);
   requireThat(C.isHash(observationLogHash) && matches.length === 1 &&
     matches[0].origin === 'captured-runtime', 'Unique captured Analyzer observation required');

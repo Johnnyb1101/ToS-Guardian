@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { execFileSync } = require('node:child_process');
 const C = require('../tools/final-corpus-lib');
 const F = require('../tools/maintenance-final-evidence');
 const { AUTHORIZATION_PURPOSE, checkAuthorization, strictCanonicalJson } = require('../tools/sites-lib');
@@ -19,7 +20,7 @@ const HEADINGS = [
   '🧭 BOTTOM LINE', '🧭 RISK LEVEL', '📥 WHAT THEY COLLECT', '🔴 DATA SELLING & SHARING',
   '🔴 OPT-OUT RIGHTS', '📋 HOW TO OPT OUT RIGHT NOW', '🟡 AUTO-RENEWAL & BILLING', '🟢 DATA DELETION RIGHTS',
 ];
-const COMPLETE = HEADINGS.map(heading => heading + '\nFixture text.').join('\n\n');
+const COMPLETE = HEADINGS.map(heading => heading + (heading === '🧭 RISK LEVEL' ? '\nModerate' : '\nFixture text.')).join('\n\n');
 const MISSING = COMPLETE.replace('🧭 BOTTOM LINE\n', '').replace('DATA SELLING & SHARING', 'DATA SHARING & SELLING');
 const GRADE = '{"accuracy":1,"completeness":0.95,"fabrications":0}';
 
@@ -50,7 +51,8 @@ test('analyzer heading whitespace tolerance preserves the required layout', () =
   }
 });
 
-const FIXED_SUMMARY = HEADINGS.join('\n') + '\n📌 OTHER IMPORTANT TERMS \t\nThey collect email. The text does not mention billing. Change your account settings.';
+const FIXED_SUMMARY = HEADINGS.map(heading => heading === '🧭 RISK LEVEL' ? heading + '\nModerate' : heading).join('\n') +
+  '\n📌 OTHER IMPORTANT TERMS \t\nThey collect email. The text does not mention billing. Change your account settings.';
 const CLAIMS = [
   { id: 'c1', analyzerQuote: 'They collect email.', verdict: 'supported', sourceQuote: 'collects an email address' },
   { id: 'c2', analyzerQuote: 'The text does not mention billing.', verdict: 'silence', sourceQuote: null },
@@ -298,6 +300,171 @@ test('numbered Luna mode is bound by the fixed-checklist protocol and request', 
   const legacy = createQualityFixture(null).spec;
   assert.throws(() => createPromptQualityProtocol({ ...legacy, independentJudge:spec.independentJudge}),
     /Invalid rubric or independent judge/);
+});
+
+test('deferred claims reserve only the pipeline and prepare a separate review from a complete pinned capture', async t => {
+  const input = setup(t, { fixedChecklist: true, deferredClaims: true });
+  const report = await runPromptQualityRehearsal(input);
+  const phases = ['analyzer', 'critic', 'judge'];
+  const expectedIds = input.plan.runs.flatMap(run =>
+    phases.map(stage => [run.provider, run.arm, run.sampleId, run.repetition, stage].join(':')));
+  assert.deepEqual(input.plan.calls.map(call => call.id), expectedIds);
+  assert.deepEqual(report.budget.attempts.map(attempt => attempt.id), expectedIds);
+  assert.ok(report.budget.attempts.every(attempt => attempt.status === 'settled'));
+  assert.deepEqual([report.providerCalls, report.fixtureDeliveries, report.gradingStatus],
+    [0, 12, 'awaiting-reviewed-claims']);
+  assert.equal(report.evaluationPassed, false);
+  for (const row of report.observations) {
+    assert.equal(row.independentGrade, null);
+    assert.deepEqual(Object.keys(row.stages).sort(), [...phases].sort());
+  }
+  const file = path.join(input.outputDirectory, 'prompt-quality-run.json');
+  const saved = fs.readFileSync(file);
+  assert.deepEqual(JSON.parse(saved), report);
+
+  const plan = observedPlanForArchive(input.plan);
+  const archive = exampleCapture(report, plan);
+  const row = archive.observations[0];
+  const sample = input.protocol.corpus.samples[0];
+  const source = input.attachments.get(sample.source.sha256).toString('utf8');
+  const output = row.stages.analyzer.output;
+  input.attachments.set(output.sha256, fs.readFileSync(path.join(input.outputDirectory, 'evidence', output.sha256)));
+  const passages = addAnalyzerHeadingContext(makeGradingPassages(source, FIXED_SUMMARY).analyzerPassages);
+  const claim = { id: 'c1', proposition: 'They collect email.', analyzerPassages: [passages.find(p => p.text.includes('They collect email.')).id] };
+  const inventoryBytes = Buffer.from(JSON.stringify({ v: 1, summarySha256: output.sha256,
+    analyzerPassagesSha256: C.digest(passages), claims: [claim] }));
+  const prepare = (capture, archivedPlan = plan) => prepareArchivedClaimReview({ ...input, plan: archivedPlan, approvedPlanHash: archivedPlan.hash, report: capture, archivedReportHash: capture.hash,
+    observationLogHash: row.log.sha256, inventoryBytes, reviewedInventorySha256: C.hashText(inventoryBytes.toString('utf8')) });
+  const request = prepare(archive);
+  assert.deepEqual(JSON.parse(JSON.parse(request.request.body).messages[1].content).claims, [claim]);
+  assert.equal(request.archivedReportHash, archive.hash);
+  assert.equal(request.observationLogHash, row.log.sha256);
+  assert.throws(() => prepare(report), /Verified captured evaluation report/);
+  assert.throws(() => prepare(exampleCapture(report, input.plan), input.plan), /Complete deferred capture/);
+  for (const edit of [
+    capture => capture.observations.pop(),
+    capture => capture.observations.reverse(),
+    capture => { capture.budget.attempts[0].status = 'reserved'; },
+  ]) {
+    const { hash, ...incomplete } = structuredClone(archive);
+    edit(incomplete);
+    assert.throws(() => prepare(C.seal(incomplete)), /[Dd]eferred capture/);
+  }
+  assert.deepEqual(fs.readFileSync(file), saved);
+  assert.equal(journalEvents(input).filter(event => event.type === 'reserve').length, 12);
+});
+
+// Model a separately pinned live archive in memory. The rehearsal report
+// itself must always retain its original origin and fixture usage.
+function observedPlanForArchive(plan) {
+  const { hash, kind, ...spec } = structuredClone(plan.protocol);
+  Object.assign(spec, require('./maintenance-prompt-quality-observed-builds.json'), { mode: 'observed' });
+  for (const sample of spec.corpus.samples) sample.provenance.method = 'official-capture';
+  const protocol = createPromptQualityProtocol(spec);
+  const pricing = structuredClone(plan.pricing);
+  for (const rate of Object.values(pricing.anthropic)) rate.maxInputTokens = 1_000_000;
+  pricing.independent.maxInputTokens = 1_050_000;
+  return createPromptQualityPlan({ protocol, pricing, journalDirectory: plan.journalDirectory, approvalId: plan.approvalId,
+    limitMicrodollars: 10_000_000, overheadMicrodollars: plan.overheadMicrodollars });
+}
+
+function exampleCapture(report, plan) {
+  const observations = report.observations.map(({ log, ...row }) => {
+    const body = { ...row, origin: 'captured-runtime', buildHash: C.digest(plan.protocol.builds[row.arm]) };
+    return { ...body, log: { sha256: C.digest(body), bytes: Buffer.byteLength(C.canonicalJson(body)) } };
+  });
+  const { hash, ...body } = report;
+  return C.seal({ ...body, observations, planHash: plan.hash, protocolHash: plan.protocol.hash,
+    origin: 'captured-runtime', providerCalls: body.fixtureDeliveries, fixtureDeliveries: 0 });
+}
+
+test('batch command verifies all reviewed cases, publishes blinded requests in manifest order and rejects incomplete output', async t => {
+  const { prepareBatch } = require('../tools/maintenance-prepare-claim-regrade');
+  const input = setup(t, { fixedChecklist: true, numberedPassages: true });
+  const rehearsal = await runPromptQualityRehearsal(input);
+  const plan = observedPlanForArchive(input.plan);
+  const report = exampleCapture(rehearsal, plan);
+  const archive = path.join(input.root, 'archive');
+  const evidence = path.join(archive, 'evidence');
+  const inventories = path.join(input.root, 'inventories');
+  fs.mkdirSync(evidence, { recursive: true });
+  fs.mkdirSync(inventories);
+  const descriptors = {};
+  for (const [hash, bytes] of input.attachments) {
+    descriptors[hash] = hash;
+    fs.writeFileSync(path.join(archive, hash), bytes);
+  }
+  fs.writeFileSync(path.join(archive, 'plan-unsigned.json'), JSON.stringify(plan));
+  fs.writeFileSync(path.join(archive, 'package-index.json'), JSON.stringify({
+    planHash: plan.hash, outputDirectory: archive, attachments: descriptors,
+  }));
+  fs.writeFileSync(path.join(archive, 'prompt-quality-run.json'), JSON.stringify(report));
+  const source = input.attachments.get(input.protocol.corpus.samples[0].source.sha256).toString('utf8');
+  const anchors = addAnalyzerHeadingContext(makeGradingPassages(source, FIXED_SUMMARY).analyzerPassages);
+  const anchor = anchors.find(row => row.text.includes('They collect email.')).id;
+  const cases = report.observations.toReversed().map(({ log, ...row }, i) => {
+    const output = row.stages.analyzer.output;
+    fs.copyFileSync(path.join(input.outputDirectory, 'evidence', output.sha256), path.join(evidence, output.sha256));
+    fs.writeFileSync(path.join(evidence, log.sha256), C.canonicalJson(row));
+    const inventoryFile = 'inventory-' + i + '.json';
+    const inventory = JSON.stringify({ v: 1, summarySha256: output.sha256, analyzerPassagesSha256: C.digest(anchors),
+      claims: [{ id: 'c1', proposition: 'They collect email.', analyzerPassages: [anchor] }] });
+    fs.writeFileSync(path.join(inventories, inventoryFile), inventory);
+    return { observationLogHash: log.sha256, inventoryFile, inventorySha256: C.hashText(inventory) };
+  });
+  const manifest = { v: 1, reportHash: report.hash, planHash: plan.hash, cases };
+  const file = path.join(input.root, 'manifest.json');
+  const output = path.join(input.root, 'batch');
+  const write = value => {
+    const bytes = JSON.stringify(value);
+    fs.writeFileSync(file, bytes);
+    return C.hashText(bytes);
+  };
+  const digest = write(manifest);
+  const cli = path.join(__dirname, '../tools/maintenance-prepare-claim-regrade.js');
+  const message = execFileSync(process.execPath, [cli, archive, inventories, file, digest, output], { encoding: 'utf8' });
+  assert.match(message, /Prepared 4 offline requests/);
+  const map = JSON.parse(fs.readFileSync(path.join(output, 'case-map.json')));
+  assert.equal(C.bodyHash(map), map.hash);
+  assert.equal(map.manifestSha256, digest);
+  assert.deepEqual(map.cases.map(row => row.observationLogHash), cases.map(row => row.observationLogHash));
+  assert.equal(fs.readdirSync(path.join(output, 'requests')).length, cases.length);
+  for (const record of map.cases) {
+    const request = fs.readFileSync(path.join(output, record.requestFile), 'utf8');
+    assert.equal(C.hashText(request), record.requestSha256);
+    const content = JSON.parse(JSON.parse(request).messages[1].content);
+    assert.deepEqual(Object.keys(content).sort(), ['analyzerPassages', 'checklist', 'claims', 'rubric', 'sourcePassages']);
+  }
+  assert.throws(() => prepareBatch(archive, inventories, file, digest, output), /already exists/);
+  const liveJournal = require('../tools/maintenance-prompt-quality-live').promptQualityLiveJournalDirectory();
+  for (const root of [archive, evidence, inventories, input.plan.journalDirectory, liveJournal]) {
+    assert.throws(() => prepareBatch(archive, inventories, file, digest, path.join(root, 'forbidden-batch')),
+      /separate from archive inputs and spending journals/);
+  }
+  fs.renameSync(input.plan.journalDirectory, path.join(input.root, 'retired-journal'));
+  const { validatePromptQualityPlan, validateArchivedPromptQualityPlan } = require('../tools/maintenance-prompt-quality');
+  assert.deepEqual(validateArchivedPromptQualityPlan(input.plan, input.plan.hash), input.plan);
+  assert.throws(() => validatePromptQualityPlan(input.plan, input.plan.hash));
+  const refused = path.join(input.root, 'refused');
+  for (const [changed, error] of [
+    [{ ...manifest, cases: cases.slice(1) }, /every planned observation/],
+    [{ ...manifest, cases: [cases[1], ...cases.slice(1)] }, /repeated or unbound observation/],
+    [{ ...manifest, cases: [...cases.slice(0, -1), { ...cases.at(-1), inventorySha256: '0'.repeat(64) }] }, /pinned digest/],
+  ]) {
+    assert.throws(() => prepareBatch(archive, inventories, file, write(changed), refused), error);
+    assert.equal(fs.existsSync(refused), false);
+    assert.ok(!fs.readdirSync(input.root).some(name => name.startsWith('.claim-regrade-')));
+  }
+  assert.throws(() => prepareBatch(archive, inventories, file, digest, refused), /pinned digest/);
+  const relabeled = exampleCapture(rehearsal, input.plan);
+  fs.writeFileSync(path.join(archive, 'plan-unsigned.json'), JSON.stringify(input.plan));
+  fs.writeFileSync(path.join(archive, 'package-index.json'), JSON.stringify({
+    planHash: input.plan.hash, outputDirectory: archive, attachments: descriptors,
+  }));
+  fs.writeFileSync(path.join(archive, 'prompt-quality-run.json'), JSON.stringify(relabeled));
+  const forgedDigest = write({ ...manifest, planHash: input.plan.hash, reportHash: relabeled.hash });
+  assert.throws(() => prepareBatch(archive, inventories, file, forgedDigest, refused), /observed plan and captured report/);
+  assert.equal(fs.existsSync(refused), false);
 });
 
 test('saved Luna output limit settles and later numbered grades complete', async t => {

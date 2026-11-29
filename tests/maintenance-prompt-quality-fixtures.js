@@ -9,7 +9,7 @@ const { makeRelease } = require('./final-test-fixtures');
 const ANTHROPIC_INPUT_CHECK = Object.freeze({ method: 'count-tokens', maxEstimatedInputTokens: 56_000, maxInputTokens: 64_000 });
 
 function createQualityFixture(journalDirectory, {
-  checkAnthropicInput = false, fixedChecklist = false, numberedPassages = false, editChecklist,
+  checkAnthropicInput = false, fixedChecklist = false, numberedPassages = false, deferredClaims = false, editChecklist,
 } = {}) {
   const attachments = new Map(), builds = {}, archives = {};
   function retain(text) {
@@ -60,7 +60,9 @@ function createQualityFixture(journalDirectory, {
     editChecklist?.(checklist);
     sample.checklist = retain(JSON.stringify(checklist, null, 2));
   }
-  if (numberedPassages) Object.assign(spec.independentJudge, { findingsFormat: 'numbered-passages', reasoningEffort: 'low' });
+  if (numberedPassages || deferredClaims) Object.assign(spec.independentJudge, {
+    findingsFormat: deferredClaims ? 'claim-ids' : 'numbered-passages', reasoningEffort: 'low',
+  });
   if (checkAnthropicInput) spec.anthropicInputCheck = ANTHROPIC_INPUT_CHECK;
   const protocol = Q.createPromptQualityProtocol(spec);
   const payload = C.seal({ v: 1, kind: 'preregistration', protocolHash: protocol.hash, reviewer: 'protocol', observedAt: now,

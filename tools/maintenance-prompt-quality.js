@@ -6,13 +6,14 @@ const os = require('node:os');
 const path = require('node:path');
 const C = require('./final-corpus-lib');
 const { checkRelease } = require('./sites-lib');
-const { localPath } = require('./maintenance-local-path');
+const { lexicalPath, localPath } = require('./maintenance-local-path');
 const { sameLocalDirectory } = require('./maintenance-dependency-smoke-approval');
 const { createObservedBudgetPlan } = require('./maintenance-observed-budget');
 
 const PROVIDERS = Object.freeze(['anthropic', 'openai']);
 const ARMS = Object.freeze(['baseline', 'candidate']);
-const STAGES = Object.freeze(['analyzer', 'critic', 'judge', 'independent']);
+const PIPELINE_STAGES = Object.freeze(['analyzer', 'critic', 'judge']);
+const STAGES = Object.freeze([...PIPELINE_STAGES, 'independent']);
 const ROLES = ['protocol', 'execution', 'human', 'judge', 'scope', 'code'];
 const SPEC = ['mode', 'declaredAt', 'builds', 'offlineComparisonHash', 'corpus', 'repetitions', 'criteria', 'rubric', 'independentJudge', 'reviewers'];
 const PLAN = ['approvalId', 'limitMicrodollars', 'overheadMicrodollars', 'journalDirectory', 'protocol', 'pricing'];
@@ -435,9 +436,9 @@ function validatePromptQualityProtocol(protocol) {
     }), 'Fixed grading thresholds required');
     const judge = protocol.independentJudge;
     const legacyJudge = exact(judge, ['model', 'prompt']);
-    const numberedJudge = protocol.v === 2 && exact(judge, ['model', 'prompt', 'findingsFormat', 'reasoningEffort']) &&
-      judge.model === 'gpt-6-luna' && judge.findingsFormat === 'numbered-passages' && judge.reasoningEffort === 'low';
-    requireThat(descriptor(protocol.rubric) && (legacyJudge || numberedJudge) &&
+    const passageJudge = protocol.v === 2 && exact(judge, ['model', 'prompt', 'findingsFormat', 'reasoningEffort']) &&
+      judge.model === 'gpt-6-luna' && ['numbered-passages', 'claim-ids'].includes(judge.findingsFormat) && judge.reasoningEffort === 'low';
+    requireThat(descriptor(protocol.rubric) && (legacyJudge || passageJudge) &&
       modelId(judge.model) && descriptor(judge.prompt), 'Invalid rubric or independent judge');
     requireThat(exact(protocol.reviewers, ROLES) && Object.values(protocol.reviewers).every(id) &&
       new Set(Object.values(protocol.reviewers)).size === ROLES.length, 'Distinct reviewer identities required');
@@ -459,6 +460,12 @@ function promptQualityCallId(run, stage) {
   return [run.provider, run.arm, run.sampleId, run.repetition, stage].join(':');
 }
 
+// Claim IDs are supplied by a reviewer after capture. This plan authorizes only
+// the image pipeline; the independent request is prepared from archived bytes.
+function promptQualityCaptureStages(protocol) {
+  return protocol.independentJudge.findingsFormat === 'claim-ids' ? PIPELINE_STAGES : STAGES;
+}
+
 function validateRate(rate, model, stage, provider, protocol) {
   requireThat(exact(rate, RATE) && modelId(rate.responseModel) && (rate.responseModel === model ||
     (rate.responseModel.startsWith(model + '-') && /^(?:\d{4}-\d{2}-\d{2}|\d{8})$/.test(rate.responseModel.slice(model.length + 1)))),
@@ -476,6 +483,14 @@ function validateRate(rate, model, stage, provider, protocol) {
 
 function createPromptQualityPlan(input) {
   requireThat(exact(input, PLAN), 'Exact plan input required');
+  const journal = localPath(input.journalDirectory);
+  requireThat(journal === input.journalDirectory && fs.statSync(journal).isDirectory() &&
+    !sameLocalDirectory(journal, path.join(os.homedir(), 'AppData', 'Local', 'ToSGuardian', 'dependency-smoke-live')),
+    'Existing canonical journal directory distinct from the smoke checkpoint required');
+  return computePromptQualityPlan(input);
+}
+
+function computePromptQualityPlan(input) {
   const value = clone(input);
   const { protocol, pricing } = value;
   const checked = validatePromptQualityProtocol(protocol);
@@ -484,20 +499,17 @@ function createPromptQualityPlan(input) {
   validateRate(pricing.independent, protocol.independentJudge.model, 'independent', 'independent', protocol);
   const runs = [];
   for (const provider of PROVIDERS) {
-    requireThat(exact(pricing[provider], STAGES.slice(0, 3)), 'Three pipeline stages required per provider');
+    requireThat(exact(pricing[provider], PIPELINE_STAGES), 'Three pipeline stages required per provider');
     for (const arm of ARMS) {
       const models = protocol.builds[arm].release.config.policy.models[provider];
-      for (const stage of STAGES.slice(0, 3)) validateRate(pricing[provider][stage], models[stage === 'judge' ? 'jury' : 'default'], stage, provider, protocol);
+      for (const stage of PIPELINE_STAGES) validateRate(pricing[provider][stage], models[stage === 'judge' ? 'jury' : 'default'], stage, provider, protocol);
       for (const { id: sampleId } of protocol.corpus.samples) {
         for (let repetition = 1; repetition <= protocol.repetitions; repetition++) runs.push({ provider, arm, sampleId, repetition });
       }
     }
   }
-  const journal = localPath(value.journalDirectory);
-  requireThat(journal === value.journalDirectory && fs.statSync(journal).isDirectory() &&
-    !sameLocalDirectory(journal, path.join(os.homedir(), 'AppData', 'Local', 'ToSGuardian', 'dependency-smoke-live')),
-    'Existing canonical journal directory distinct from the smoke checkpoint required');
-  const calls = runs.flatMap(run => STAGES.map(stage => {
+  requireThat(lexicalPath(value.journalDirectory) === value.journalDirectory, 'Canonical journal path required');
+  const calls = runs.flatMap(run => promptQualityCaptureStages(protocol).map(stage => {
     const { responseModel, ...rate } = stage === 'independent' ? pricing.independent : pricing[run.provider][stage];
     return { id: promptQualityCallId(run, stage), ...rate };
   }));
@@ -508,8 +520,17 @@ function createPromptQualityPlan(input) {
 }
 
 function validatePromptQualityPlan(plan, approvedPlanHash) {
+  return verifyPlan(plan, approvedPlanHash, createPromptQualityPlan);
+}
+
+function validateArchivedPromptQualityPlan(plan, approvedPlanHash) {
+  // An archived review uses the historical journal path only as sealed data.
+  return verifyPlan(plan, approvedPlanHash, computePromptQualityPlan);
+}
+
+function verifyPlan(plan, approvedPlanHash, compute) {
   requireThat(C.isHash(approvedPlanHash) && plan?.hash === approvedPlanHash, 'Approved plan hash required');
-  const computed = createPromptQualityPlan(Object.fromEntries(PLAN.map(k => [k, plan[k]])));
+  const computed = compute(Object.fromEntries(PLAN.map(k => [k, plan[k]])));
   requireThat(same(computed, plan), 'Prompt quality plan changed after approval');
   return computed;
 }
@@ -557,4 +578,5 @@ function verifyPromptQualityPreregistration({ protocol, preregistration, reviewe
 }
 
 module.exports = { PROVIDERS, ARMS, STAGES, ANTHROPIC_FULL_CONTEXT_TOKENS, createPromptQualityProtocol, validatePromptQualityProtocol, createPromptQualityPlan,
-  validatePromptQualityPlan, promptQualityPreregistrationMessage, verifyPromptQualityPreregistration, readQualityAttachment, promptQualityCallId };
+  validatePromptQualityPlan, promptQualityPreregistrationMessage, verifyPromptQualityPreregistration, readQualityAttachment, promptQualityCallId,
+  promptQualityCaptureStages, validateArchivedPromptQualityPlan };
