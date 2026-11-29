@@ -1,6 +1,7 @@
 'use strict';
 
 const { canonicalJson } = require('./final-corpus-lib');
+const { RISK_LEVELS } = require('./jury-lib');
 const { readOpenAITextUsage } = require('./maintenance-openai-contract');
 const { parseUnambiguousJson } = require('./maintenance-observed-live-transport');
 const { makeGradingPassages } = require('./maintenance-prompt-quality-checklist');
@@ -9,8 +10,9 @@ const { requestBytes } = require('./release-class');
 const MAX_REQUEST_BYTES = 1000000; // Match the fixed provider transport.
 const MAX_RESPONSE_BYTES = 1048576;
 const OPENAI_ENDPOINT = 'https://api.openai.com/v1/chat/completions';
+const RISK_HEADING = '🧭 RISK LEVEL';
 const HEADINGS = [
-  '🧭 BOTTOM LINE', '🧭 RISK LEVEL', '📥 WHAT THEY COLLECT', '🔴 DATA SELLING & SHARING',
+  '🧭 BOTTOM LINE', RISK_HEADING, '📥 WHAT THEY COLLECT', '🔴 DATA SELLING & SHARING',
   '🔴 OPT-OUT RIGHTS', '📋 HOW TO OPT OUT RIGHT NOW', '🟡 AUTO-RENEWAL & BILLING', '🟢 DATA DELETION RIGHTS',
 ];
 
@@ -210,21 +212,36 @@ function readIndependentGrade(result) {
   return grade;
 }
 
+function trimHorizontalEnd(line) {
+  let end = line.length;
+  while (end > 0 && (line[end - 1] === ' ' || line[end - 1] === '\t')) end--;
+  return line.slice(0, end);
+}
+
+function checkAnalyzerRiskLevel(lines, isHeading) {
+  const riskHeadingIndex = lines.findIndex(line => trimHorizontalEnd(line) === RISK_HEADING);
+  if (riskHeadingIndex === -1) return 'missing-heading';
+  const nextHeadingIndex = lines.findIndex((line, index) => index > riskHeadingIndex && isHeading(line));
+  const riskBlock = lines.slice(riskHeadingIndex + 1, nextHeadingIndex === -1 ? lines.length : nextHeadingIndex);
+  if (riskBlock.every(line => line.trim() === '')) return 'missing-value';
+  const [rating, ...remainingLines] = riskBlock;
+  if (!RISK_LEVELS.includes(trimHorizontalEnd(rating)) || remainingLines.some(line => line.trim() !== '')) {
+    return 'invalid-value';
+  }
+  return null;
+}
+
 function checkAnalyzerHeadings(summary, version = 1) {
   const lines = summary.split(/\r?\n/u);
-  const trimHeadingEnd = line => {
-    let end = line.length;
-    while (end > 0 && (line[end - 1] === ' ' || line[end - 1] === '\t')) end--;
-    return line.slice(0, end);
-  };
-  const headings = lines
-    .filter(line => (version === 2 && /^[\s#>*_`-]*📌/u.test(line)) || /^(?:🧭|📥|🔴|📋|🟡|🟢) /u.test(line))
-    .map(trimHeadingEnd);
+  const isHeading = line => (version === 2 && /^[\s#>*_`-]*📌/u.test(line)) || /^(?:🧭|📥|🔴|📋|🟡|🟢) /u.test(line);
+  const headings = lines.filter(isHeading).map(trimHorizontalEnd);
+  const riskLevelIssue = version === 2 ? checkAnalyzerRiskLevel(lines, isHeading) : null;
   return {
-    passed: trimHeadingEnd(lines[0]) === HEADINGS[0] && (headings.length === HEADINGS.length ||
+    passed: !riskLevelIssue && trimHorizontalEnd(lines[0]) === HEADINGS[0] && (headings.length === HEADINGS.length ||
       (version === 2 && headings.length === HEADINGS.length + 1 && headings.at(-1) === OPTIONAL_HEADING)) &&
       HEADINGS.every((heading, index) => headings[index] === heading),
     missing: HEADINGS.filter(heading => !headings.includes(heading)),
+    ...(riskLevelIssue && { riskLevelIssue }),
   };
 }
 

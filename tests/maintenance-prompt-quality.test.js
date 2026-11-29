@@ -4,7 +4,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { test } = require('node:test');
 const Q = require('../tools/maintenance-prompt-quality');
+const { checkAnalyzerHeadings } = require('../tools/maintenance-prompt-quality-provider');
 const F = require('../tools/maintenance-final-evidence');
 const C = require('../tools/final-corpus-lib');
 const { releaseConfigHash } = require('../tools/sites-lib');
@@ -102,3 +104,44 @@ if (process.platform === 'win32') {
   } finally { fs.rmdirSync(journalDirectory); }
 }
 console.log('PASS prompt quality protocol, preregistration, release-scope isolation and plan checks');
+
+test('v2 analyzer headings accept each plain risk rating with trailing spaces or tabs', () => {
+  for (const rating of ['Low', 'Moderate', 'High']) {
+    const summary = analyzerSummaryWithRisk(['🧭 RISK LEVEL \t', rating + '  \t', '']);
+    assert.deepEqual(checkAnalyzerHeadings(summary, 2), { passed: true, missing: [] });
+    assert.deepEqual(checkAnalyzerHeadings(summary.replaceAll('\n', '\r\n'), 2), { passed: true, missing: [] });
+  }
+});
+
+test('v2 analyzer headings distinguish missing risk headings, missing values and invalid values', () => {
+  const heading = '🧭 RISK LEVEL';
+  assert.deepEqual(checkAnalyzerHeadings(analyzerSummaryWithRisk([]), 2),
+    { passed: false, missing: [heading], riskLevelIssue: 'missing-heading' });
+  for (const block of [[heading], [heading, ' ', '\t']]) {
+    assert.deepEqual(checkAnalyzerHeadings(analyzerSummaryWithRisk(block), 2),
+      { passed: false, missing: [], riskLevelIssue: 'missing-value' });
+  }
+  for (const value of [
+    'Not covered in this document.', 'Medium', 'low', ' High', 'High\u00a0', '**High**',
+    'Low or Moderate', 'Low.', 'Low because collection is minimal.', 'Low\nHigh', 'Low\nFurther explanation.',
+    '\nLow',
+  ]) {
+    assert.deepEqual(checkAnalyzerHeadings(analyzerSummaryWithRisk([heading, value]), 2),
+      { passed: false, missing: [], riskLevelIssue: 'invalid-value' }, value);
+  }
+});
+
+test('v1 analyzer heading checks retain their historical shape and heading-only validation', () => {
+  assert.deepEqual(checkAnalyzerHeadings(analyzerSummaryWithRisk(['🧭 RISK LEVEL'])),
+    { passed: true, missing: [] });
+  assert.deepEqual(checkAnalyzerHeadings(analyzerSummaryWithRisk([])),
+    { passed: false, missing: ['🧭 RISK LEVEL'] });
+});
+
+function analyzerSummaryWithRisk(riskBlock) {
+  return [
+    '🧭 BOTTOM LINE', 'Fixture summary.', '', ...riskBlock, '📥 WHAT THEY COLLECT',
+    '🔴 DATA SELLING & SHARING', '🔴 OPT-OUT RIGHTS', '📋 HOW TO OPT OUT RIGHT NOW',
+    '🟡 AUTO-RENEWAL & BILLING', '🟢 DATA DELETION RIGHTS',
+  ].join('\n');
+}
