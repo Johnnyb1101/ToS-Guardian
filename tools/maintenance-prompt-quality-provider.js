@@ -134,11 +134,16 @@ function validateQualityRequest(captured, call) {
   return { capture, bytes };
 }
 
+function continuesAnalyzer(call) {
+  return call.stage === 'analyzer' && call.analyzerOutputLimitPolicy === 'continue';
+}
+
 function anthropicResponse(response, call) {
   const usage = response.usage;
   const content = response.content;
   const blocks = Array.isArray(content) ? content.filter(block => block?.type === 'text') : [];
-  requireThat(response.type === 'message' && response.role === 'assistant' && response.stop_reason === 'end_turn' &&
+  const outputLimitReached = continuesAnalyzer(call) && response.stop_reason === 'max_tokens';
+  requireThat(response.type === 'message' && response.role === 'assistant' && (response.stop_reason === 'end_turn' || outputLimitReached) &&
     blocks.length === 1 && text(blocks[0].text) &&
     content.every(block => ['text', 'thinking', 'redacted_thinking'].includes(block?.type)),
   'Anthropic evaluation response was refused, truncated or unsupported');
@@ -155,18 +160,20 @@ function anthropicResponse(response, call) {
   requireThat(details == null || (exact(details, ['thinking_tokens']) &&
     tokens(details.thinking_tokens) && details.thinking_tokens <= usage.output_tokens),
   'Invalid Anthropic thinking-token breakdown');
-  return { text: blocks[0].text, usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens } };
+  return { text: blocks[0].text, usage: { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
+    ...(outputLimitReached && { outputLimitReached }) };
 }
 
 function openaiResponse(response, call) {
   const choice = Array.isArray(response.choices) && response.choices.length === 1 ? response.choices[0] : null;
   const message = choice?.message;
-  const outputLimitReached = isLowReasoningLuna(call) && choice?.finish_reason === 'length';
+  const lunaLimit = isLowReasoningLuna(call) && choice?.finish_reason === 'length';
+  const outputLimitReached = lunaLimit || (continuesAnalyzer(call) && choice?.finish_reason === 'length');
   requireThat(response.object === 'chat.completion' && response.service_tier === 'default' &&
     only(choice, ['index', 'message', 'finish_reason', 'logprobs']) && choice.index === 0 &&
     (choice.finish_reason === 'stop' || outputLimitReached) && choice.logprobs == null &&
     only(message, ['role', 'content', 'refusal', 'annotations']) && message.role === 'assistant' &&
-    message.refusal == null && (outputLimitReached
+    message.refusal == null && (lunaLimit
       ? message.content === null || wellFormedText(message.content)
       : text(message.content)) &&
     (message.annotations === undefined || (Array.isArray(message.annotations) && message.annotations.length === 0)),
@@ -180,7 +187,7 @@ function openaiResponse(response, call) {
     call.pricing.inputMicrodollarsPerMillion >= 500_000 &&
     call.pricing.outputMicrodollarsPerMillion >= 750_000;
   requireThat(usage.cacheWriteTokens === 0 || coveredCacheWrites, 'Unsupported OpenAI cache write usage');
-  requireThat(!outputLimitReached || usage.outputTokens === call.pricing.maxOutputTokens,
+  requireThat(!lunaLimit || usage.outputTokens === call.pricing.maxOutputTokens,
     'Independent grader length receipt did not reach the approved token cap');
   return { text: message.content ?? '', usage: {
     inputTokens: usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens,
@@ -201,6 +208,9 @@ function readQualityResponse(delivery, call) {
   requireThat(tokens(inputTokens) && inputTokens > 0 && inputTokens <= call.pricing.maxInputTokens &&
     tokens(outputTokens) && outputTokens > 0 && outputTokens <= call.pricing.maxOutputTokens,
   'Incomplete or over-budget evaluation token usage');
+  if (call.stage === 'analyzer' && result.outputLimitReached) {
+    requireThat(outputTokens === call.pricing.maxOutputTokens, 'Analyzer output-limit receipt did not reach the approved token cap');
+  }
   return { ...result, requestId: delivery.requestId, completionId: response.id, body };
 }
 

@@ -24,6 +24,21 @@ function input() {
 }
 
 const plan = createObservedBudgetPlan(input());
+function pipelineBudgetInput() {
+  const calls = ['anthropic:baseline:first:1', 'openai:candidate:second:2'].flatMap(prefix =>
+    ['analyzer', 'critic', 'judge'].map(stage => ({ ...input().calls[0], id: prefix + ':' + stage })));
+  return { ...input(), limitMicrodollars: 30, calls, analyzerOutputLimitPolicy: 'continue' };
+}
+
+test('continuation requires a sealed policy and same-observation dependency triples', () => {
+  const enrolled = pipelineBudgetInput();
+  const { analyzerOutputLimitPolicy, ...legacy } = enrolled;
+  assert.notEqual(createObservedBudgetPlan(enrolled).hash, createObservedBudgetPlan(legacy).hash);
+  assert.throws(() => createObservedBudgetPlan({ ...enrolled, analyzerOutputLimitPolicy: 'retry' }), /budget plan/);
+  enrolled.calls[1].id = 'anthropic:candidate:first:1:critic';
+  assert.throws(() => createObservedBudgetPlan(enrolled), /dependencies required/);
+});
+
 function fixture(t) {
   const temp = path.resolve(os.tmpdir());
   const dir = fs.mkdtempSync(path.join(temp, 'tos-observed-budget-'));
@@ -55,6 +70,68 @@ test('preflight seals a defensive copy and rounds each token charge up', () => {
 if (process.platform !== 'win32') {
   test('journal rejects unverified platforms', () => assert.throws(() => openObservedBudget(os.tmpdir(), plan), /Windows/));
 } else {
+  test('a paid truncated Analyzer consumes only its two unissued dependencies across restart', t => {
+    const { dir, log } = fixture(t);
+    const approved = createObservedBudgetPlan(pipelineBudgetInput());
+    const ids = approved.calls.map(call => call.id);
+    const usage = { inputTokens: 1, outputTokens: 2 };
+    const proof = digest('retained evidence');
+    let budget = openObservedBudget(dir, approved);
+    budget.reserve(ids[0], requestHash);
+    assert.throws(() => budget.settleAnalyzerOutputLimit(ids[0], { ...usage, outputTokens: 1 }, proof), /Invalid observed/);
+    assert.throws(() => budget.settleAnalyzerOutputLimit(ids[0], usage, ''), /Invalid observed/);
+    budget.settleAnalyzerOutputLimit(ids[0], usage, proof);
+    assert.throws(() => budget.settleAnalyzerOutputLimit(ids[0], usage, proof), /Matching pending/);
+    const before = budget.snapshot();
+    assert.equal(before.plannedCursor, 3);
+    assert.deepEqual(before.skippedCalls, ids.slice(1, 3).map(id => ({ id, analyzerId: ids[0], evidenceHash: proof })));
+    assert.deepEqual(before.attempts, [{ id: ids[0], requestHash, usage, evidenceHash: proof, outcome: 'output-limit',
+      status: 'settled', reservedMicrodollars: 4, actualMicrodollars: 3 }]);
+    budget.close();
+    assert.equal(fs.readFileSync(log, 'utf8').trimEnd().split('\n').length, 3);
+    budget = openObservedBudget(dir, approved);
+    assert.deepEqual(budget.snapshot(), before);
+    assert.throws(() => budget.reserve(ids[1], requestHash), /Next planned/);
+    budget.reserve(ids[3], requestHash);
+    budget.settle(ids[3], usage);
+    budget.reserve(ids[4], requestHash);
+    assert.throws(() => budget.settleAnalyzerOutputLimit(ids[4], usage, proof), /Planned Analyzer/);
+    budget.settle(ids[4], usage);
+    budget.reserve(ids[5], requestHash);
+    budget.settle(ids[5], usage);
+    assert.equal(budget.snapshot().plannedCursor, 6);
+    assert.equal(budget.snapshot().attempts.length, 4);
+    budget.close();
+  });
+
+  for (const damage of ['unapproved', 'wrong dependencies', 'partial dependencies', 'under cap', 'zero input', 'repeated']) {
+    test('replay rejects a rehashed output-limit settlement: ' + damage, t => {
+      const { dir, log, lock } = fixture(t);
+      const input = pipelineBudgetInput();
+      if (damage === 'unapproved') delete input.analyzerOutputLimitPolicy;
+      const approved = createObservedBudgetPlan(input);
+      const ids = approved.calls.map(call => call.id);
+      const budget = openObservedBudget(dir, approved);
+      budget.reserve(ids[0], requestHash);
+      const usage = { inputTokens: 1, outputTokens: 2 };
+      budget.settle(ids[0], usage);
+      budget.close();
+      const lines = fs.readFileSync(log, 'utf8').trimEnd().split('\n').slice(0, 2);
+      const event = { type: 'settle-analyzer-output-limit', id: ids[0], usage, evidenceHash: digest('evidence'),
+        skippedIds: ids.slice(1, 3) };
+      if (damage === 'wrong dependencies') event.skippedIds[1] = ids[5];
+      if (damage === 'partial dependencies') event.skippedIds.pop();
+      if (damage === 'zero input') event.usage.inputTokens = 0;
+      if (damage === 'under cap') event.usage.outputTokens--;
+      const transition = seal({ sequence: 2, previous: JSON.parse(lines[1]).hash, event });
+      lines.push(canonicalJson(transition));
+      if (damage === 'repeated') lines.push(canonicalJson(seal({ sequence: 3, previous: transition.hash, event })));
+      fs.writeFileSync(log, lines.join('\n') + '\n');
+      assert.throws(() => openObservedBudget(dir, approved), /Invalid observed|Matching pending/);
+      assert.ok(fs.existsSync(lock));
+    });
+  }
+
   test('one recovery preserves incident bytes and binds the retried first request across restart', t => {
     const { dir } = fixture(t);
     const recoveryPlan = createObservedBudgetPlan({

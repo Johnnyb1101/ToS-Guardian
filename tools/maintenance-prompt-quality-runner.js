@@ -10,7 +10,7 @@ const {
 } = require('./maintenance-prompt-quality-checklist');
 const { localPaths } = require('./maintenance-local-path');
 const { sameLocalDirectory } = require('./maintenance-dependency-smoke-approval');
-const { openObservedBudget } = require('./maintenance-observed-budget');
+const { openObservedBudget, observedCallCost } = require('./maintenance-observed-budget');
 const { isApprovedPromptQualityExecution, promptQualityLiveJournalDirectory } = require('./maintenance-prompt-quality-live');
 const {
   promptQualityCaptureStages, ANTHROPIC_FULL_CONTEXT_TOKENS, validatePromptQualityPlan, verifyPromptQualityPreregistration,
@@ -117,7 +117,25 @@ function callScope(run, stage, build, protocol, pricing) {
     return { provider: 'openai', stage, model, pricing: pricing.independent, findingsFormat, reasoningEffort };
   }
   const model = build.release.config.policy.models[run.provider][stage === 'judge' ? 'jury' : 'default'];
-  return { provider: run.provider, stage, model, pricing: pricing[run.provider][stage] };
+  return { provider: run.provider, stage, model, pricing: pricing[run.provider][stage],
+    ...(stage === 'analyzer' && protocol.analyzerOutputLimitPolicy && { analyzerOutputLimitPolicy: protocol.analyzerOutputLimitPolicy }) };
+}
+
+function captureCoverage(runs, observations) {
+  const pairs = new Map();
+  let incomplete = 0;
+  for (const [index, run] of runs.entries()) {
+    const { provider, sampleId, repetition, arm } = run;
+    const key = [provider, sampleId, repetition].join(':');
+    if (!pairs.has(key)) pairs.set(key, { provider, sampleId, repetition, incompleteArms: [] });
+    if (observations[index].captureStatus === 'analyzer-output-limit') {
+      pairs.get(key).incompleteArms.push(arm);
+      incomplete++;
+    }
+  }
+  return { scheduled: runs.length, complete: runs.length - incomplete, incomplete,
+    studyStatus: incomplete ? 'incomplete' : 'complete',
+    incompletePairs: [...pairs.values()].filter(pair => pair.incompleteArms.length) };
 }
 
 function requireAnthropicChargeHeadroom(budget, pricing) {
@@ -134,7 +152,13 @@ function requireAnthropicChargeHeadroom(budget, pricing) {
 async function verifyImageReplay(replayResponse, build, call, result) {
   const replay = await replayResponse(build.artifact.sha256, { provider: call.provider, body: result.body });
   const usage = replay?.usage;
-  requireThat(['parsed', 'fenced-json'].includes(replay?.outcome) && replay.parsed?.text === result.text &&
+  const truncated = call.stage === 'analyzer' && result.outputLimitReached;
+  if (truncated) {
+    const cached = call.provider === 'openai' ? JSON.parse(result.body).usage.prompt_tokens_details?.cached_tokens ?? 0 : 0;
+    requireThat(replay?.outcome === 'truncated' && usage?.cacheReadTokens === cached && usage.cacheWriteTokens === 0 &&
+      usage.inputTokens === result.usage.inputTokens - cached, 'Analyzer truncation disagrees with the pinned runtime');
+  }
+  requireThat((truncated || ['parsed', 'fenced-json'].includes(replay?.outcome)) && replay.parsed?.text === result.text &&
     usage && usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens === result.usage.inputTokens &&
     usage.outputTokens === result.usage.outputTokens, 'Evaluation response disagrees with the pinned runtime');
 }
@@ -236,18 +260,19 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
           requireThat(!requestIds.has(requestId) && !responseIds.has(completionId), 'Repeated provider receipt identity');
           requestIds.add(requestId);
           responseIds.add(completionId);
+          if (stage === 'analyzer' && result.outputLimitReached) await verifyImageReplay(replayResponse, build, call, result);
         } catch (error) {
           try { budget.fail(id); } finally { retainFailure('unknown-cost'); }
           throw error;
         }
+        const truncated = stage === 'analyzer' && result.outputLimitReached;
+        let accounting = 'settlement-unconfirmed';
         try {
-          budget.settle(id, result.usage);
-        } catch (error) {
-          retainFailure('settlement-unconfirmed');
-          throw error;
-        }
-        try {
-          if (stage !== 'independent') await verifyImageReplay(replayResponse, build, call, result);
+          if (!truncated) {
+            budget.settle(id, result.usage);
+            accounting = 'settled';
+            if (stage !== 'independent') await verifyImageReplay(replayResponse, build, call, result);
+          }
           if (stage === 'independent') {
             if (protocol.v === 2) {
               try {
@@ -266,21 +291,26 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
           }
           const observation = { provider: call.provider, model: call.model, responseModel: call.pricing.responseModel,
             capture: captureRef, request: requestRef, response, output: keep(Buffer.from(result.text)), receipt,
-            usage: result.usage, ...(inputCheck && { inputCheck }), ...(independentGradeError && { independentGradeError }) };
+            usage: result.usage, ...(truncated && { outputLimitReached: true }), ...(inputCheck && { inputCheck }),
+            ...(independentGradeError && { independentGradeError }) };
           stages[stage] = { ...observation, log: keep(encode({
-            kind: 'prompt-quality-completed-call', planHash: bound.hash, origin, callId: id, ...observation,
+            kind: truncated ? 'prompt-quality-truncated-call' : 'prompt-quality-completed-call',
+            planHash: bound.hash, origin, callId: id, ...observation,
           })) };
+          if (truncated) budget.settleAnalyzerOutputLimit(id, result.usage, stages.analyzer.log.sha256);
         } catch (error) {
-          retainFailure('settled');
+          retainFailure(accounting);
           throw error;
         }
         if (stage === 'analyzer') {
           summary = result.text;
           headingCheck = checkAnalyzerHeadings(summary, protocol.v);
+          if (truncated) break;
         }
       }
       const observation = { ...run, origin, buildHash, sourceHash: sample.source.sha256,
         ...(sample.checklist && { checklist: sample.checklist }), stages, headingCheck, independentGrade,
+        ...(protocol.analyzerOutputLimitPolicy && { captureStatus: stages.analyzer.outputLimitReached ? 'analyzer-output-limit' : 'complete' }),
         ...(independentGradeError && { independentGradeError }) };
       observations.push({ ...observation, log: keep(encode(observation)) });
     }
@@ -289,6 +319,7 @@ async function runBoundPromptQuality({ plan, approvedPlanHash, preregistration, 
       v: protocol.v, kind: 'maintenance-prompt-quality-run-report', phase: 'prompt-quality-evaluation',
       diagnosticOnly: true, promotionEligible: false, evaluationPassed: false,
       ...(deferred && { gradingStatus: 'awaiting-reviewed-claims' }),
+      ...(protocol.analyzerOutputLimitPolicy && { captureCoverage: captureCoverage(bound.runs, observations) }),
       origin, planHash: bound.hash, protocolHash: protocol.hash,
       providerCalls: live ? deliveries : 0, fixtureDeliveries: live ? 0 : deliveries,
       ...(protocol.anthropicInputCheck && { inputChecks }),
@@ -313,13 +344,95 @@ function runPromptQualityRehearsal(input) {
   });
 }
 
-function verifyDeferredCapture(report, plan) {
+// New captures retain the bytes of every issued stage, including the partial
+// Analyzer. Bind the row and stage logs to those bytes before using any sibling.
+function verifyContinuedCapture(report, plan, attachments) {
+  const same = (a, b) => C.canonicalJson(a) === C.canonicalJson(b);
+  const { protocol } = plan;
+  const { budget } = report;
+  const requestIds = new Set(), completionIds = new Set(), countIds = new Set();
+  const skipped = [];
+  let issued = 0;
+  const evidence = ref => {
+    const bytes = attachments.get(ref?.sha256);
+    requireThat(Buffer.isBuffer(bytes) && bytes.length === ref.bytes && sha(bytes) === ref.sha256,
+      'Deferred capture evidence missing or changed');
+    return bytes;
+  };
+  requireThat(report.observations.length === plan.runs.length && budget.plannedCursor === plan.calls.length &&
+    budget.limitMicrodollars === plan.budget.limitMicrodollars && budget.overheadMicrodollars === plan.budget.overheadMicrodollars &&
+    budget.reservedMicrodollars === plan.budget.totalMicrodollars, 'Deferred capture budget or schedule differs');
+  for (const [index, run] of plan.runs.entries()) {
+    const { log, ...row } = report.observations[index];
+    const sample = protocol.corpus.samples.find(s => s.id === run.sampleId);
+    const build = protocol.builds[run.arm];
+    const truncated = row.captureStatus === 'analyzer-output-limit';
+    const stages = truncated ? ['analyzer'] : promptQualityCaptureStages(protocol);
+    requireThat((truncated || row.captureStatus === 'complete') && Object.keys(run).every(k => row[k] === run[k]) &&
+      row.origin === report.origin && row.buildHash === C.digest(build) && row.sourceHash === sample.source.sha256 &&
+      same(row.checklist, sample.checklist) && row.independentGrade === null && !Object.hasOwn(row, 'independentGradeError') &&
+      same(Object.keys(row.stages).sort(), [...stages].sort()) && evidence(log).equals(encode(row)),
+    'Deferred capture observation differs from its frozen run or log');
+    for (const stage of stages) {
+      const id = promptQualityCallId(run, stage);
+      const { log: stageLog, ...record } = row.stages[stage];
+      const call = callScope(run, stage, build, protocol, plan.pricing);
+      const captureBytes = evidence(record.capture);
+      const capture = JSON.parse(utf8(captureBytes));
+      const validated = validateQualityRequest({ ...capture, headers: Object.fromEntries(capture.headers) }, call);
+      requireThat(validated.capture.equals(captureBytes) && validated.bytes.equals(evidence(record.request)) &&
+        record.provider === call.provider && record.model === call.model && record.responseModel === call.pricing.responseModel,
+      'Deferred capture request differs from its scheduled stage');
+      const result = readQualityResponse({ ...record.receipt, response: evidence(record.response) }, call);
+      const requestId = call.provider + ':' + result.requestId, completionId = call.provider + ':' + result.completionId;
+      requireThat(!requestIds.has(requestId) && !completionIds.has(completionId) &&
+        same(result.usage, record.usage) && Buffer.from(result.text).equals(evidence(record.output)) &&
+        Boolean(result.outputLimitReached) === truncated && (truncated ? record.outputLimitReached === true : !Object.hasOwn(record, 'outputLimitReached')),
+      'Deferred capture receipt, usage or output differs');
+      requestIds.add(requestId);
+      completionIds.add(completionId);
+      const kind = truncated ? 'prompt-quality-truncated-call' : 'prompt-quality-completed-call';
+      requireThat(evidence(stageLog).equals(encode({ ...record, kind, planHash: plan.hash, origin: report.origin, callId: id })),
+        'Deferred capture stage log differs');
+      if (stage === 'analyzer') requireThat(same(row.headingCheck, checkAnalyzerHeadings(result.text, protocol.v)),
+        'Deferred capture Analyzer heading diagnostic differs');
+      const check = record.inputCheck;
+      if (call.provider === 'anthropic' && protocol.anthropicInputCheck) {
+        requireThat(check?.requestSha256 === record.request.sha256 && receiptId(check.requestId) &&
+          !countIds.has(check.requestId) && Number.isSafeInteger(check.inputTokens) && check.inputTokens > 0 &&
+          check.inputTokens <= protocol.anthropicInputCheck.maxEstimatedInputTokens, 'Deferred capture input count differs');
+        countIds.add(check.requestId);
+      } else requireThat(check === undefined, 'Unexpected deferred capture input count');
+      const attempt = budget.attempts[issued++];
+      const rate = call.pricing;
+      requireThat(attempt?.status === 'settled' && attempt.id === id && attempt.requestHash === record.request.sha256 &&
+        attempt.reservedMicrodollars === Number(observedCallCost(rate, rate.maxInputTokens, rate.maxOutputTokens)) &&
+        attempt.actualMicrodollars === Number(observedCallCost(rate, result.usage.inputTokens, result.usage.outputTokens)) &&
+        same(attempt.usage, result.usage) && (truncated ? attempt.outcome === 'output-limit' && attempt.evidenceHash === stageLog.sha256 :
+          !Object.hasOwn(attempt, 'outcome') && !Object.hasOwn(attempt, 'evidenceHash')),
+      'Deferred capture settlement differs from stage evidence');
+      if (truncated) {
+        for (const dependency of ['critic', 'judge']) skipped.push({
+          id: promptQualityCallId(run, dependency), analyzerId: id, evidenceHash: stageLog.sha256,
+        });
+      }
+    }
+  }
+  requireThat(issued === report.providerCalls && issued === budget.attempts.length && issued + skipped.length === plan.calls.length &&
+    same(budget.skippedCalls, skipped) && (!protocol.anthropicInputCheck || report.inputChecks === countIds.size) &&
+    same(report.captureCoverage, captureCoverage(plan.runs, report.observations)),
+  'Deferred capture coverage, dependent skips or delivery counts differ');
+}
+
+function verifyDeferredCapture(report, plan, attachments) {
   const stages = promptQualityCaptureStages(plan.protocol);
   requireThat(plan.protocol.mode === 'observed' && report.v === 2 && report.gradingStatus === 'awaiting-reviewed-claims' &&
     report.evaluationPassed === false && report.diagnosticOnly === true && report.promotionEligible === false &&
-    report.observations.length === plan.runs.length && report.providerCalls === plan.calls.length &&
-    report.fixtureDeliveries === 0 && report.budget?.halted === false &&
-    report.budget.attempts?.length === plan.calls.length, 'Complete deferred capture required');
+    report.observations.length === plan.runs.length && report.fixtureDeliveries === 0 &&
+    report.budget?.halted === false, 'Complete deferred capture required');
+  if (plan.protocol.analyzerOutputLimitPolicy === 'continue') return verifyContinuedCapture(report, plan, attachments);
+  requireThat(report.providerCalls === plan.calls.length && report.budget.attempts?.length === plan.calls.length,
+    'Complete deferred capture required');
   for (const [index, run] of plan.runs.entries()) {
     const { log, ...row } = report.observations[index];
     requireThat(Object.keys(run).every(key => row[key] === run[key]) && row.origin === 'captured-runtime' &&
@@ -337,8 +450,7 @@ function verifyDeferredCapture(report, plan) {
 
 // Archived claim review prepares request bytes and scores an already captured
 // receipt. It does not open credentials, a transport, or an evaluation journal.
-function prepareArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, observationLogHash,
-  attachments, inventoryBytes, reviewedInventorySha256 }) {
+function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, attachments }) {
   const bound = validateArchivedPromptQualityPlan(plan, approvedPlanHash);
   const { protocol } = bound;
   requireThat(protocol.v === 2 && protocol.independentJudge.model === 'gpt-6-luna' &&
@@ -348,11 +460,29 @@ function prepareArchivedClaimReview({ plan, approvedPlanHash, report, archivedRe
     C.bodyHash(report) === archivedReportHash && report.kind === 'maintenance-prompt-quality-run-report' &&
     report.origin === 'captured-runtime' && report.planHash === bound.hash && report.protocolHash === protocol.hash &&
     Array.isArray(report.observations), 'Verified captured evaluation report required');
-  if (protocol.independentJudge.findingsFormat === 'claim-ids') verifyDeferredCapture(report, bound);
-  const matches = report.observations.filter(row => row.log?.sha256 === observationLogHash);
-  requireThat(C.isHash(observationLogHash) && matches.length === 1 &&
-    matches[0].origin === 'captured-runtime', 'Unique captured Analyzer observation required');
-  const observation = matches[0];
+  if (protocol.independentJudge.findingsFormat === 'claim-ids') verifyDeferredCapture(report, bound, attachments);
+  const observations = new Map();
+  for (const row of report.observations) {
+    const key = row.log?.sha256;
+    observations.set(key, observations.has(key) ? null : structuredClone(row));
+  }
+  return ({ observationLogHash, inventoryBytes, reviewedInventorySha256 }) => prepareVerifiedClaimReview({
+    bound, archivedReportHash, observation: observations.get(observationLogHash), observationLogHash,
+    attachments, inventoryBytes, reviewedInventorySha256,
+  });
+}
+
+function prepareArchivedClaimReview(options) {
+  return openArchivedClaimReview(options)(options);
+}
+
+function prepareVerifiedClaimReview({ bound, archivedReportHash, observation, observationLogHash,
+  attachments, inventoryBytes, reviewedInventorySha256 }) {
+  const { protocol } = bound;
+  requireThat(C.isHash(observationLogHash) && observation?.origin === 'captured-runtime',
+    'Unique captured Analyzer observation required');
+  requireThat(protocol.analyzerOutputLimitPolicy !== 'continue' || observation.captureStatus === 'complete',
+    'Incomplete Analyzer observation is ineligible for claim review');
   const sampleRecord = protocol.corpus.samples.find(sample => sample.id === observation.sampleId);
   requireThat(sampleRecord && C.canonicalJson(observation.checklist) === C.canonicalJson(sampleRecord.checklist),
     'Captured observation does not match the frozen checklist');
@@ -397,4 +527,4 @@ function prepareArchivedClaimReview({ plan, approvedPlanHash, report, archivedRe
   return { ...binding, request, gradeCapturedResponse };
 }
 
-module.exports = { readSources, runBoundPromptQuality, runPromptQualityRehearsal, prepareArchivedClaimReview };
+module.exports = { readSources, runBoundPromptQuality, runPromptQualityRehearsal, prepareArchivedClaimReview, openArchivedClaimReview };

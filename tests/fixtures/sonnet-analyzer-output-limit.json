@@ -1,0 +1,30 @@
+{
+  "model": "claude-sonnet-4-6",
+  "id": "msg-fixture-retained-sonnet-analyzer",
+  "type": "message",
+  "role": "assistant",
+  "content": [
+    {
+      "type": "text",
+      "text": "🧭 BOTTOM LINE\nRead the Docs hosts your documentation publicly by default and runs ads on free community sites.\n\n🧭 RISK LEVEL\nLow\n\n📥 WHAT THEY COLLECT\n- **Email is required:** You must provide a valid email address to sign up; your real name is optional unless paying or signing up as a legal entity.\n- **Billing info collected:** Paid accounts require additional information for billing, including a credit card, PayPal, or other approved payment method.\n- **User Personal Information defined:** Includes username, password, email, real name, and photograph — the Privacy Policy (linked, not supplied) gives full details.\n- **Private project contents:** Read the Docs stores contents of private projects and treats them as confidential, accessed only in limited circumstances.\n\n🔴 DATA SELLING & SHARING\n- **API ban on selling user data:** You may not use the Read the Docs API to download data for spamming or to sell users' personal information to recruiters, headhunters, or job boards.\n- **Private projects may be disclosed:** Read the Docs may be compelled by law to disclose private project contents; the Privacy Policy (linked, not supplied) covers how compelled disclosures are handled.\n- **Private project access by employees:** Employees may access private project contents only with your consent for support, or without consent when required for security or legal reasons.\n- **First-party ads only:** Read the Docs runs its own ads on Community Documentation Sites; it states it does not run advertiser code and hosts all ad images itself.\n- **Privacy Policy governs data sharing:** Full details on what data is shared and with whom are in the linked Privacy Policy, which is not supplied here.\n\n🔴 OPT-OUT RIGHTS\n- **Public vs. private content:** On Read the Docs Business you can host documentation privately; on Read the Docs Community, all content is public with no opt-out from public visibility.\n- **Ads on Community sites:** The terms permit advertising on Community Documentation Sites and do not describe an opt-out from ads.\n- **Downgrade your plan:** You may change your service level at any time via billing settings, though downgrading may cost you access to content, features, or capacity.\n- **API access controls:** You can avoid high-throughput API use; subscription-based API access is available for users who need it.\n\n📋 HOW TO OPT OUT RIGHT NOW\n- **Cancel your account:** Go to Settings in the global navigation bar at the top of the screen; cancellation by email or phone is not accepted.\n- **Change your billing plan:** Go into your billing settings to upgrade or downgrade your plan at any time.\n- **Other controls:** The document gives no instructions for opting out of ads or changing content visibility beyond choosing a private plan on Read the Docs Business.\n\n🟡 AUTO-RENEWAL & BILLING\nService is billed in advance on a monthly or yearly basis and is non-refundable, with no credits for partial months or unused time; upgrading triggers an immediate charge, and switching from monthly to yearly billing is charged in full at the next monthly billing date.\n\n🟢 DATA DELETION RIGHTS\nIf you cancel your account, Read the Docs will delete your full profile and repository content within 90 days, except where retention is needed to comply with legal obligations, resolve disputes, or enforce agreements, and deleted data cannot be recovered.\n\n📌 OTHER IMPORTANT TERMS\n- **You own your content:** You retain ownership of content you create, but you grant Read the Docs a broad license to store, parse, display, copy, back up, and share it as needed to run the service; this license ends when you remove your content.\n- **No selling your content:** Read the Docs explicitly cannot sell your content or use it outside of providing the service.\n- **All Community content is public:** On Read the Docs Community, all content is publicly visible to any user by design.\n- **You waive moral rights:** You retain moral rights but waive the ability to assert them against Read the Docs to the extent needed for it to exercise its license.\n- **Third-party developer rules:** If you build an app using the API that collects user data, you must limit use to the stated purpose, apply reasonable security, provide a privacy notice, and offer users a way to delete their data.\n- **Read the Docs can terminate anytime:** Read the Docs may suspend or terminate your account at any time, with or without cause or notice, effective immediately.\n- **You indemnify Read the Docs:** You agree to defend and cover Read the Docs' legal costs for claims arising from your use of the service or violation of these terms.\n- **No warranties given:** The service is provided \"as is\" with all warranties disclaimed, including fitness for purpose, security, accuracy, and uninterrupted availability.\n- **Liability is capped at nothing:** Read the Docs excludes liability for lost profits, data loss, and indirect or consequential damages of any kind.\n- **Terms can change:** Read the Docs may change terms at any time; material changes (like price increases) get at least 30 days' notice posted on the website; continued use after non-material changes counts as acceptance.\n- **Oregon law applies:** This agreement is governed by U.S. federal law and the laws of the State of Oregon.\n- **Read"
+    }
+  ],
+  "container": null,
+  "stop_reason": "max_tokens",
+  "stop_sequence": null,
+  "stop_details": null,
+  "usage": {
+    "input_tokens": 8596,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 0
+    },
+    "output_tokens": 1200,
+    "service_tier": "standard",
+    "inference_geo": "global",
+    "speed": "standard"
+  },
+  "diagnostics": null
+}

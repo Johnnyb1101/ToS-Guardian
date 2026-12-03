@@ -537,12 +537,16 @@ function validateCorpus(protocol) {
   requireThat(corpus.requiredCoverage.every(tag => covered.has(tag)), 'Missing declared coverage');
 }
 
+function protocolFields(spec) {
+  return [...SPEC, ...['anthropicInputCheck', 'analyzerOutputLimitPolicy'].filter(key => Object.hasOwn(spec ?? {}, key))];
+}
+
 function validatePromptQualityProtocol(protocol) {
   try {
-    const fields = Object.hasOwn(protocol ?? {}, 'anthropicInputCheck') ? [...SPEC, 'anthropicInputCheck'] : SPEC;
+    const fields = protocolFields(protocol);
     requireThat(exact(protocol, [...fields, 'v', 'kind', 'hash']) && [1, 2].includes(protocol.v) &&
       protocol.kind === 'maintenance-prompt-quality-protocol' && C.bodyHash(protocol) === protocol.hash, 'Invalid prompt quality protocol seal or shape');
-    if (fields !== SPEC) {
+    if (Object.hasOwn(protocol, 'anthropicInputCheck')) {
       requireThat(same(protocol.anthropicInputCheck, ANTHROPIC_INPUT_CHECK), 'Invalid Anthropic input check');
     }
     requireThat(['fixture', 'observed'].includes(protocol.mode) && stamp(protocol.declaredAt), 'Invalid protocol mode or declaration time');
@@ -562,6 +566,10 @@ function validatePromptQualityProtocol(protocol) {
       judge.model === 'gpt-6-luna' && ['numbered-passages', 'claim-ids'].includes(judge.findingsFormat) && judge.reasoningEffort === 'low';
     requireThat(descriptor(protocol.rubric) && (legacyJudge || passageJudge) &&
       modelId(judge.model) && descriptor(judge.prompt), 'Invalid rubric or independent judge');
+    if (Object.hasOwn(protocol, 'analyzerOutputLimitPolicy')) {
+      requireThat(protocol.analyzerOutputLimitPolicy === 'continue' && passageJudge && judge.findingsFormat === 'claim-ids',
+        'Analyzer output-limit continuation requires deferred claim-ID grading');
+    }
     requireThat(exact(protocol.reviewers, ROLES) && Object.values(protocol.reviewers).every(id) &&
       new Set(Object.values(protocol.reviewers)).size === ROLES.length, 'Distinct reviewer identities required');
     return { valid: true, reasons: [] };
@@ -569,7 +577,7 @@ function validatePromptQualityProtocol(protocol) {
 }
 
 function createPromptQualityProtocol(spec) {
-  const fields = Object.hasOwn(spec ?? {}, 'anthropicInputCheck') ? [...SPEC, 'anthropicInputCheck'] : SPEC;
+  const fields = protocolFields(spec);
   const version = spec?.v === 2 ? 2 : 1;
   requireThat(exact(spec, version === 2 ? [...fields, 'v'] : fields), 'Exact protocol specification required');
   const protocol = C.seal({ v: version, kind: 'maintenance-prompt-quality-protocol', ...clone(spec) });
@@ -637,7 +645,8 @@ function computePromptQualityPlan(input) {
   }));
   const binding = C.seal({ v: 1, kind: 'maintenance-prompt-quality-plan', ...value, runs, calls });
   const budget = createObservedBudgetPlan({ approvalId: value.approvalId, planHash: binding.hash, limitMicrodollars: value.limitMicrodollars,
-    overheadMicrodollars: value.overheadMicrodollars, calls });
+    overheadMicrodollars: value.overheadMicrodollars, calls,
+    ...(protocol.analyzerOutputLimitPolicy && { analyzerOutputLimitPolicy: protocol.analyzerOutputLimitPolicy }) });
   return { ...binding, budget };
 }
 

@@ -10,6 +10,7 @@ const ANTHROPIC_INPUT_CHECK = Object.freeze({ method: 'count-tokens', maxEstimat
 
 function createQualityFixture(journalDirectory, {
   checkAnthropicInput = false, fixedChecklist = false, numberedPassages = false, deferredClaims = false, editChecklist,
+  analyzerOutputLimitPolicy, sampleIds = ['sample'],
 } = {}) {
   const attachments = new Map(), builds = {}, archives = {};
   function retain(text) {
@@ -45,25 +46,30 @@ function createQualityFixture(journalDirectory, {
     if (role === 'protocol') signer = privateKey;
   }
   const now = '2026-11-26T12:00:00.000Z';
+  const samples = sampleIds.map(id => ({ id, coverage: ['privacy'],
+    source: retain(id === 'sample' ? 'Our service collects an email address.' : `${id} collects an email address.`),
+    provenance: { url: `https://example.test/privacy${id === 'sample' ? '' : '/' + id}`, capturedAt: now, method: 'fixture' },
+  }));
   const spec = { mode: 'fixture', declaredAt: now, builds, offlineComparisonHash: C.hashText('fixture offline package'),
-    corpus: { samples: [{ id: 'sample', coverage: ['privacy'], source: retain('Our service collects an email address.'),
-      provenance: { url: 'https://example.test/privacy', capturedAt: now, method: 'fixture' } }], requiredCoverage: ['privacy'] },
+    corpus: { samples, requiredCoverage: ['privacy'] },
     repetitions: 1, criteria: { minAccuracy: 0.8, minCompleteness: 0.8, maxFabrications: 0, maxMeanRegression: 0 },
     rubric: retain('Evaluate accuracy and completeness against the source.'),
     independentJudge: { model: 'gpt-6-luna', prompt: retain('Evaluate the summary using only the supplied source and rubric.') }, reviewers };
   if (fixedChecklist) {
     spec.v = 2;
     spec.criteria = { minAccuracy: 0.9, minCompleteness: 0.8, maxFabrications: 0, maxMeanRegression: 0.05 };
-    const sample = spec.corpus.samples[0];
-    const checklist = { v: 2, sampleId: sample.id, sourceHash: sample.source.sha256,
-      items: [{ id: 'email', sourceQuote: 'collects an email address', condition: 'Identify email collection.' }] };
-    editChecklist?.(checklist);
-    sample.checklist = retain(JSON.stringify(checklist, null, 2));
+    for (const sample of samples) {
+      const checklist = { v: 2, sampleId: sample.id, sourceHash: sample.source.sha256,
+        items: [{ id: 'email', sourceQuote: 'collects an email address', condition: 'Identify email collection.' }] };
+      editChecklist?.(checklist);
+      sample.checklist = retain(JSON.stringify(checklist, null, 2));
+    }
   }
   if (numberedPassages || deferredClaims) Object.assign(spec.independentJudge, {
     findingsFormat: deferredClaims ? 'claim-ids' : 'numbered-passages', reasoningEffort: 'low',
   });
   if (checkAnthropicInput) spec.anthropicInputCheck = ANTHROPIC_INPUT_CHECK;
+  if (analyzerOutputLimitPolicy !== undefined) spec.analyzerOutputLimitPolicy = analyzerOutputLimitPolicy;
   const protocol = Q.createPromptQualityProtocol(spec);
   const payload = C.seal({ v: 1, kind: 'preregistration', protocolHash: protocol.hash, reviewer: 'protocol', observedAt: now,
     outcome: 'pass', attachment: retain('Offline fixture declaration') });

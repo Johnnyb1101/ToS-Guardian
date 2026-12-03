@@ -137,6 +137,21 @@ test('the reviewed material-terms pair admits an observed protocol with fixed ch
   assert.ok(readSources(protocol, attachments).get('sample').checkpoints.has('email'));
 });
 
+test('continuing after an Analyzer output limit requires a newly signed deferred protocol', () => {
+  const { spec, protocol, preregistration, reviewerRegistry, attachments, now } =
+    createQualityFixture(undefined, { fixedChecklist: true, deferredClaims: true });
+  const opted = Q.createPromptQualityProtocol({ ...spec, analyzerOutputLimitPolicy: 'continue' });
+  assert.notEqual(opted.hash, protocol.hash);
+  assert.throws(() => Q.verifyPromptQualityPreregistration({ protocol: opted, preregistration, reviewerRegistry, attachments, now }),
+    /preregistration declaration/);
+  for (const policy of [false, null, 'retry', 'skip']) {
+    assert.throws(() => Q.createPromptQualityProtocol({ ...spec, analyzerOutputLimitPolicy: policy }), /output-limit continuation/);
+  }
+  for (const other of [fixture.spec, createQualityFixture(undefined, { fixedChecklist: true, numberedPassages: true }).spec]) {
+    assert.throws(() => Q.createPromptQualityProtocol({ ...other, analyzerOutputLimitPolicy: 'continue' }), /output-limit continuation/);
+  }
+});
+
 test('the reviewed material-terms pair plans only capture stages for both providers', {
   skip: process.platform !== 'win32' && 'Local plan creation requires a verified Windows journal path',
 }, () => {

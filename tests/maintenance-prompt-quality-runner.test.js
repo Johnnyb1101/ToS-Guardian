@@ -111,7 +111,8 @@ function setup(t, options) {
     shapeRequest({ provider, stage, build, buildHash, sourceUrl, sourceText, sourceHash, prior }) {
       assert.equal(C.digest(build), buildHash);
       assert.equal(C.hashText(sourceText), sourceHash);
-      assert.equal(sourceUrl, 'https://example.test/privacy');
+      const sample = protocol.corpus.samples.find(row => row.source.sha256 === sourceHash);
+      assert.equal(sourceUrl, sample?.provenance.url);
       assert.equal(prior, stage === 'analyzer' ? null : options?.fixedChecklist ? FIXED_SUMMARY : build.commit === protocol.builds.baseline.commit ? MISSING : COMPLETE);
       const model = build.release.config.policy.models[provider][stage === 'judge' ? 'jury' : 'default'];
       const max_tokens = pricing[provider][stage].maxOutputTokens;
@@ -141,6 +142,276 @@ function setup(t, options) {
     },
   };
 }
+
+const OUTPUT_LIMIT_OPTIONS = {
+  fixedChecklist: true, deferredClaims: true, analyzerOutputLimitPolicy: 'continue',
+  sampleIds: ['read-the-docs-terms', 'godot-asset-store-terms', 'zotero-privacy', 'loc-website-privacy'],
+};
+
+function retainedSonnetOutputLimit() {
+  // Retained HTTP 200 body with a synthetic completion ID.
+  return fs.readFileSync(path.join(__dirname, 'fixtures', 'sonnet-analyzer-output-limit.json'), 'utf8');
+}
+
+function useOutputLimitFixture(input, id, body) {
+  const delivery = { ...input.fixtures.get(id), response: Buffer.from(body) };
+  input.fixtures.set(id, delivery);
+  const provider = id.split(':')[0];
+  const receipt = JSON.parse(body);
+  const text = provider === 'anthropic' ? receipt.content[0].text : receipt.choices[0].message.content;
+  const usage = provider === 'anthropic'
+    ? { inputTokens: receipt.usage.input_tokens, outputTokens: receipt.usage.output_tokens, cacheReadTokens: 0, cacheWriteTokens: 0 }
+    : { inputTokens: receipt.usage.prompt_tokens - receipt.usage.prompt_tokens_details.cached_tokens,
+      outputTokens: receipt.usage.completion_tokens, cacheReadTokens: receipt.usage.prompt_tokens_details.cached_tokens,
+      cacheWriteTokens: 0 };
+  const replayResponse = input.replayResponse;
+  input.replayResponse = (digest, request) => {
+    if (request.body !== body) return replayResponse(digest, request);
+    assert.ok(Object.hasOwn(input.archiveLocations, digest));
+    assert.equal(request.provider, provider);
+    return { outcome: 'truncated', parsed: { text }, usage: { ...usage } };
+  };
+  return { delivery, text };
+}
+
+function openAIOutputLimitBody(input, id) {
+  const receipt = JSON.parse(input.fixtures.get(id).response);
+  receipt.choices[0].finish_reason = 'length';
+  receipt.choices[0].message.content += '\nUnfinished sentence';
+  receipt.usage.completion_tokens = input.plan.pricing.openai.analyzer.maxOutputTokens;
+  receipt.usage.total_tokens = receipt.usage.prompt_tokens + receipt.usage.completion_tokens;
+  return receipt;
+}
+
+function verifyOutputLimitRun(input, report, slot, retained, usage, actualMicrodollars) {
+  const ids = input.plan.calls.map(call => call.id);
+  const analyzerId = ids[slot];
+  const expectedPaid = ids.filter((id, index) => index !== slot + 1 && index !== slot + 2);
+  assert.deepEqual([report.providerCalls, report.fixtureDeliveries, report.observations.length], [0, 46, 16]);
+  const { provider, arm, sampleId, repetition } = input.plan.runs[slot / 3];
+  assert.deepEqual(report.captureCoverage, { scheduled: 16, complete: 15, incomplete: 1, studyStatus: 'incomplete',
+    incompletePairs: [{ provider, sampleId, repetition, incompleteArms: [arm] }] });
+  assert.equal(report.evaluationPassed, false);
+  assert.equal(report.budget.plannedCursor, 48);
+  assert.equal(report.budget.halted, false);
+  assert.deepEqual(report.budget.attempts.map(attempt => attempt.id), expectedPaid);
+  assert.ok(report.budget.attempts.every(attempt => attempt.status === 'settled'));
+  assert.deepEqual(report.observations.map(row => row.captureStatus),
+    input.plan.runs.map((run, index) => index === slot / 3 ? 'analyzer-output-limit' : 'complete'));
+  const row = report.observations[slot / 3];
+  assert.deepEqual(Object.keys(row.stages), ['analyzer']);
+  assert.equal(row.independentGrade, null);
+  assert.equal(row.headingCheck.passed, true);
+  const analyzer = row.stages.analyzer;
+  assert.equal(analyzer.outputLimitReached, true);
+  assert.deepEqual(analyzer.usage, usage);
+  const attempt = report.budget.attempts.find(item => item.id === analyzerId);
+  assert.deepEqual(attempt.usage, usage);
+  assert.equal(attempt.actualMicrodollars, actualMicrodollars);
+  assert.equal(attempt.outcome, 'output-limit');
+  assert.equal(attempt.evidenceHash, analyzer.log.sha256);
+  assert.deepEqual(report.budget.skippedCalls, ids.slice(slot + 1, slot + 3).map(id => ({
+    id, analyzerId, evidenceHash: analyzer.log.sha256,
+  })));
+  const evidence = ref => fs.readFileSync(path.join(input.outputDirectory, 'evidence', ref.sha256));
+  assert.deepEqual(evidence(analyzer.response), retained.delivery.response);
+  assert.equal(evidence(analyzer.output).toString('utf8'), retained.text);
+  const log = JSON.parse(evidence(analyzer.log));
+  assert.equal(log.kind, 'prompt-quality-truncated-call');
+  assert.equal(log.callId, analyzerId);
+  assert.deepEqual(log.response, analyzer.response);
+  const events = journalEvents(input);
+  assert.deepEqual(events.filter(event => event.type === 'reserve').map(event => event.id), expectedPaid);
+  assert.deepEqual(events.filter(event => ['settle', 'settle-analyzer-output-limit'].includes(event.type))
+    .map(event => event.id), expectedPaid);
+  assert.deepEqual(events.filter(event => event.type === 'settle-analyzer-output-limit'), [{
+    type: 'settle-analyzer-output-limit', id: analyzerId, usage, evidenceHash: analyzer.log.sha256,
+    skippedIds: ids.slice(slot + 1, slot + 3),
+  }]);
+}
+
+test('the retained Sonnet Analyzer output limit settles once at slot 13 and leaves all OpenAI calls intact', async t => {
+  const input = setup(t, { ...OUTPUT_LIMIT_OPTIONS, checkAnthropicInput: true });
+  const pricing = structuredClone(input.plan.pricing);
+  Object.assign(pricing.anthropic.analyzer, { inputMicrodollarsPerMillion: 6_000_000, outputMicrodollarsPerMillion: 15_000_000 });
+  const { approvalId, overheadMicrodollars, journalDirectory, protocol } = input.plan;
+  input.plan = createPromptQualityPlan({ approvalId, overheadMicrodollars, journalDirectory, protocol, pricing,
+    limitMicrodollars: 10_000_000 });
+  input.approvedPlanHash = input.plan.hash;
+  input.inputCounts = new Map(input.plan.calls.filter(call => call.id.startsWith('anthropic:')).map(call =>
+    [call.id, { requestId: 'count-' + call.id.replaceAll(':', '-'), inputTokens: 8596 }]));
+  const slot = 12;
+  const id = input.plan.calls[slot].id;
+  assert.equal(id, 'anthropic:candidate:read-the-docs-terms:1:analyzer');
+  assert.equal(input.plan.calls[slot + 3].id, 'anthropic:candidate:godot-asset-store-terms:1:analyzer');
+  const retained = useOutputLimitFixture(input, id, retainedSonnetOutputLimit());
+  const report = await runPromptQualityRehearsal(input);
+  verifyOutputLimitRun(input, report, slot, retained, { inputTokens: 8596, outputTokens: 1200 }, 69_576);
+  assert.equal(report.inputChecks, 22);
+  assert.equal(report.budget.attempts.filter(attempt => attempt.id.startsWith('openai:')).length, 24);
+});
+
+test('a synthetic OpenAI Analyzer length receipt skips only its two dependent stages', async t => {
+  const input = setup(t, OUTPUT_LIMIT_OPTIONS);
+  const slot = 27;
+  const id = input.plan.calls[slot].id;
+  assert.equal(id, 'openai:baseline:godot-asset-store-terms:1:analyzer');
+  const retained = useOutputLimitFixture(input, id, JSON.stringify(openAIOutputLimitBody(input, id)));
+  const report = await runPromptQualityRehearsal(input);
+  verifyOutputLimitRun(input, report, slot, retained, { inputTokens: 10, outputTokens: 1200 }, 4);
+  assert.equal(report.budget.attempts.filter(attempt => attempt.id.startsWith('anthropic:')).length, 24);
+});
+
+test('two incomplete arms are counted as one incomplete provider pair', async t => {
+  const input = setup(t, { ...OUTPUT_LIMIT_OPTIONS, sampleIds: ['sample'] });
+  for (const arm of ['baseline', 'candidate']) {
+    const id = `openai:${arm}:sample:1:analyzer`;
+    useOutputLimitFixture(input, id, JSON.stringify(openAIOutputLimitBody(input, id)));
+  }
+  const report = await runPromptQualityRehearsal(input);
+  assert.equal(report.fixtureDeliveries, 8);
+  assert.equal(report.budget.skippedCalls.length, 4);
+  assert.equal(report.budget.plannedCursor, 12);
+  assert.equal(report.evaluationPassed, false);
+  assert.deepEqual(report.captureCoverage, { scheduled: 4, complete: 2, incomplete: 2, studyStatus: 'incomplete',
+    incompletePairs: [{ provider: 'openai', sampleId: 'sample', repetition: 1, incompleteArms: ['baseline', 'candidate'] }] });
+});
+
+test('an enrolled study with complete answers retains every stage and a complete paired capture', async t => {
+  const input = setup(t, { fixedChecklist: true, deferredClaims: true, analyzerOutputLimitPolicy: 'continue' });
+  const report = await runPromptQualityRehearsal(input);
+  assert.deepEqual(report.captureCoverage, { scheduled: 4, complete: 4, incomplete: 0, studyStatus: 'complete', incompletePairs: [] });
+  assert.deepEqual(report.budget.skippedCalls, []);
+  assert.deepEqual(report.budget.attempts.map(a => a.id), input.plan.calls.map(c => c.id));
+  assert.equal(report.fixtureDeliveries, 12);
+  assert.equal(report.evaluationPassed, false);
+  assert.equal(report.gradingStatus, 'awaiting-reviewed-claims');
+});
+
+test('Analyzer output-limit parsing rejects invalid or unsupported receipts and requires an opt-in', t => {
+  const input = setup(t, OUTPUT_LIMIT_OPTIONS);
+  const id = input.plan.calls.find(call => call.id.startsWith('openai:') && call.id.endsWith(':analyzer')).id;
+  const capped = openAIOutputLimitBody(input, id);
+  const call = { provider: 'openai', stage: 'analyzer', pricing: input.plan.pricing.openai.analyzer };
+  const optedIn = { ...call, analyzerOutputLimitPolicy: 'continue' };
+  const delivery = input.fixtures.get(id);
+  const parse = (body, scope = optedIn, overrides = {}) =>
+    readQualityResponse({ ...delivery, response: Buffer.from(JSON.stringify(body)), ...overrides }, scope);
+  assert.throws(() => parse(capped, call), /unsupported tier, refusal or output/);
+  assert.throws(() => parse(capped, { ...optedIn, stage: 'critic' }), /unsupported tier, refusal or output/);
+  assert.throws(() => parse(capped, optedIn, { status: 503 }), /Incomplete or unsuccessful/);
+  assert.throws(() => parse(capped, optedIn, { requestId: '' }), /Incomplete or unsuccessful/);
+  for (const [description, change, message] of [
+    ['wrong model', body => { body.model = 'wrong-model'; }, /identity or model/],
+    ['wrong tier', body => { body.service_tier = 'priority'; }, /unsupported tier/],
+    ['refusal', body => { body.choices[0].message.refusal = 'Declined.'; }, /refusal/],
+    ['empty partial summary', body => { body.choices[0].message.content = ''; }, /unsupported tier, refusal or output/],
+    ['unsupported stop', body => { body.choices[0].finish_reason = 'content_filter'; }, /unsupported tier, refusal or output/],
+    ['inconsistent usage', body => { body.usage.total_tokens++; }, /usage.*inconsistent/i],
+    ['above cap', body => { body.usage.completion_tokens++; body.usage.total_tokens++; }, /usage.*inconsistent/i],
+    ['below cap', body => { body.usage.completion_tokens--; body.usage.total_tokens--; }, /token cap/],
+    ['unsupported cache write', body => { body.usage.prompt_tokens_details.cache_write_tokens = 1; }, /cache write/],
+  ]) {
+    const body = structuredClone(capped);
+    change(body);
+    assert.throws(() => parse(body), message, description);
+  }
+  const ambiguous = JSON.stringify(capped).replace('"finish_reason":"length"', '"finish_reason":"stop","finish_reason":"length"');
+  assert.throws(() => parse(capped, optedIn, { response: Buffer.from(ambiguous) }), /Duplicate JSON/);
+});
+
+test('the retained Sonnet receipt needs the enrolled Analyzer stage, exact usage cap and supported billing metadata', () => {
+  const { pricing } = createQualityFixture();
+  const original = JSON.parse(retainedSonnetOutputLimit());
+  const call = { provider: 'anthropic', stage: 'analyzer', pricing: pricing.anthropic.analyzer };
+  const optedIn = { ...call, analyzerOutputLimitPolicy: 'continue' };
+  function parse(response, scope = optedIn) {
+    return readQualityResponse({ status: 200, requestId: 'fixture-sonnet-request',
+      response: Buffer.from(JSON.stringify(response)) }, scope);
+  }
+  assert.equal(parse(original).outputLimitReached, true);
+  assert.throws(() => parse(original, call), /refused, truncated or unsupported/);
+  assert.throws(() => parse(original, { ...optedIn, stage: 'judge' }), /refused, truncated or unsupported/);
+  for (const [change, message] of [
+    [body => { body.stop_reason = 'refusal'; }, /refused, truncated or unsupported/],
+    [body => { body.content = []; }, /refused, truncated or unsupported/],
+    [body => { body.usage.service_tier = 'priority'; }, /Unsupported Anthropic tier/],
+    [body => { body.usage.cache_read_input_tokens = 1; }, /Unsupported Anthropic tier/],
+    [body => { body.usage.output_tokens--; }, /token cap/],
+    [body => { body.usage.output_tokens++; }, /over-budget evaluation token usage/],
+  ]) {
+    const body = structuredClone(original);
+    change(body);
+    assert.throws(() => parse(body), message);
+  }
+});
+
+test('the runner halts before issuing dependent calls for unconfirmed Analyzer output limits', async t => {
+  const scenarios = [
+    ['legacy policy', undefined, undefined, /unsupported tier, refusal or output/],
+    ['duplicate request ID', 'continue', (input, id, prior) => {
+      input.fixtures.get(id).requestId = prior.requestId;
+    }, /Repeated provider receipt identity/],
+    ['duplicate completion ID', 'continue', (input, id, prior) => {
+      const delivery = input.fixtures.get(id);
+      const body = JSON.parse(delivery.response);
+      body.id = JSON.parse(prior.response).id;
+      delivery.response = Buffer.from(JSON.stringify(body));
+    }, /Repeated provider receipt identity/],
+    ['runtime accepted incomplete text', 'continue', input => {
+      const replay = input.replayResponse;
+      input.replayResponse = (digest, request) => {
+        const checked = replay(digest, request);
+        if (checked.outcome === 'truncated') checked.outcome = 'parsed';
+        return checked;
+      };
+    }, /disagrees with the pinned runtime/],
+    ['runtime returned different usage', 'continue', input => {
+      const replay = input.replayResponse;
+      input.replayResponse = (digest, request) => {
+        const checked = replay(digest, request);
+        if (checked.outcome === 'truncated') checked.usage.outputTokens--;
+        return checked;
+      };
+    }, /disagrees with the pinned runtime/],
+    ['runtime returned different cache usage with the same input total', 'continue', input => {
+      const replay = input.replayResponse;
+      input.replayResponse = (digest, request) => {
+        const checked = replay(digest, request);
+        if (checked.outcome === 'truncated') {
+          checked.usage.inputTokens++;
+          checked.usage.cacheReadTokens--;
+        }
+        return checked;
+      };
+    }, /disagrees with the pinned runtime/],
+    ['runtime returned different text', 'continue', input => {
+      const replay = input.replayResponse;
+      input.replayResponse = (digest, request) => {
+        const checked = replay(digest, request);
+        if (checked.outcome === 'truncated') checked.parsed.text += ' ...';
+        return checked;
+      };
+    }, /disagrees with the pinned runtime/],
+  ];
+  for (const [name, analyzerOutputLimitPolicy, edit, message] of scenarios) {
+    await t.test(name, async subtest => {
+      const input = setup(subtest, { fixedChecklist: true, deferredClaims: true, analyzerOutputLimitPolicy });
+      const slot = input.plan.calls.findIndex(call => call.id.startsWith('openai:candidate:'));
+      const id = input.plan.calls[slot].id;
+      const body = JSON.stringify(openAIOutputLimitBody(input, id));
+      useOutputLimitFixture(input, id, body);
+      edit?.(input, id, input.fixtures.get(input.plan.calls[slot - 3].id));
+      await assert.rejects(runPromptQualityRehearsal(input), message);
+      const events = journalEvents(input);
+      assert.deepEqual(events.filter(event => event.type === 'reserve').map(event => event.id),
+        input.plan.calls.slice(0, slot + 1).map(call => call.id));
+      assert.equal(events.some(event => event.type === 'settle-analyzer-output-limit'), false);
+      assert.deepEqual(events.at(-1), { type: 'fail', id });
+      assert.equal(fs.existsSync(path.join(input.outputDirectory, 'prompt-quality-run.json')), false);
+    });
+  }
+});
 
 test('fixed checklist bytes and hand-scored evidence survive rehearsal across both arms and providers', async t => {
   const input = setup(t, { fixedChecklist: true });
@@ -377,6 +648,108 @@ function exampleCapture(report, plan) {
   return C.seal({ ...body, observations, planHash: plan.hash, protocolHash: plan.protocol.hash,
     origin: 'captured-runtime', providerCalls: body.fixtureDeliveries, fixtureDeliveries: 0 });
 }
+
+test('continued archive verifies all scheduled evidence and prepares only complete claim reviews', async t => {
+  const { prepareBatch } = require('../tools/maintenance-prepare-claim-regrade');
+  const { observedCallCost } = require('../tools/maintenance-observed-budget');
+  const input = setup(t, { ...OUTPUT_LIMIT_OPTIONS, sampleIds: ['sample'] });
+  const id = input.plan.calls.find(call => call.id.startsWith('openai:')).id;
+  useOutputLimitFixture(input, id, JSON.stringify(openAIOutputLimitBody(input, id)));
+  const rehearsal = await runPromptQualityRehearsal(input);
+  const plan = observedPlanForArchive(input.plan);
+  const { hash, ...reportBody } = exampleCapture(rehearsal, plan);
+  const archive = path.join(input.root, 'archive');
+  const evidence = path.join(archive, 'evidence');
+  const inventories = path.join(input.root, 'inventories');
+  fs.mkdirSync(archive);
+  fs.cpSync(path.join(input.outputDirectory, 'evidence'), evidence, { recursive: true });
+  fs.mkdirSync(inventories);
+  function retain(value) {
+    const bytes = Buffer.from(C.canonicalJson(value));
+    const ref = { bytes: bytes.length, sha256: C.digest(value) };
+    fs.writeFileSync(path.join(evidence, ref.sha256), bytes);
+    return ref;
+  }
+  // Model a separately pinned archive with observed plan hashes, logs and
+  // reserves. The actual run and its fixture journal stay untouched.
+  Object.assign(reportBody.budget, { reservedMicrodollars: plan.budget.totalMicrodollars,
+    limitMicrodollars: plan.budget.limitMicrodollars });
+  for (const row of reportBody.observations) {
+    for (const stage of Object.values(row.stages)) {
+      const log = JSON.parse(fs.readFileSync(path.join(evidence, stage.log.sha256)));
+      stage.log = retain({ ...log, planHash: plan.hash, origin: reportBody.origin });
+      const rate = plan.calls.find(call => call.id === log.callId);
+      const attempt = reportBody.budget.attempts.find(call => call.id === log.callId);
+      attempt.reservedMicrodollars = Number(observedCallCost(rate, rate.maxInputTokens, rate.maxOutputTokens));
+      if (stage.outputLimitReached) {
+        attempt.evidenceHash = stage.log.sha256;
+        for (const skip of reportBody.budget.skippedCalls) skip.evidenceHash = stage.log.sha256;
+      }
+    }
+    const { log, ...body } = row;
+    row.log = retain(body);
+  }
+  const report = C.seal(reportBody);
+  const descriptors = {};
+  for (const [digest, bytes] of input.attachments) {
+    fs.writeFileSync(path.join(archive, digest), bytes);
+    descriptors[digest] = digest;
+  }
+  for (const digest of fs.readdirSync(evidence)) input.attachments.set(digest, fs.readFileSync(path.join(evidence, digest)));
+  fs.writeFileSync(path.join(archive, 'plan-unsigned.json'), JSON.stringify(plan));
+  fs.writeFileSync(path.join(archive, 'package-index.json'), JSON.stringify({
+    planHash: plan.hash, outputDirectory: archive, attachments: descriptors,
+  }));
+  fs.writeFileSync(path.join(archive, 'prompt-quality-run.json'), JSON.stringify(report));
+  const source = input.attachments.get(input.protocol.corpus.samples[0].source.sha256).toString();
+  const passages = addAnalyzerHeadingContext(makeGradingPassages(source, FIXED_SUMMARY).analyzerPassages);
+  const eligible = report.observations.filter(row => row.captureStatus === 'complete');
+  const partial = report.observations.find(row => row.captureStatus === 'analyzer-output-limit');
+  const inventoryBytes = Buffer.from(JSON.stringify({ v: 1, summarySha256: eligible[0].stages.analyzer.output.sha256,
+    analyzerPassagesSha256: C.digest(passages), claims: [{ id: 'c1', proposition: 'They collect email.',
+      analyzerPassages: [passages.find(p => p.text.includes('They collect email.')).id] }] }));
+  const inventorySha256 = C.hashText(inventoryBytes.toString());
+  const prepare = (capture, row) => prepareArchivedClaimReview({ plan, approvedPlanHash: plan.hash, report: capture,
+    archivedReportHash: capture.hash, observationLogHash: row.log.sha256, attachments: input.attachments,
+    inventoryBytes, reviewedInventorySha256: inventorySha256 });
+  assert.equal(prepare(report, eligible[0]).observationLogHash, eligible[0].log.sha256);
+  assert.throws(() => prepare(report, partial), /ineligible/);
+  for (const mutate of [
+    body => body.budget.skippedCalls.reverse(),
+    body => { body.budget.skippedCalls[0].evidenceHash = eligible[0].stages.analyzer.log.sha256; },
+    body => { body.budget.attempts[0].actualMicrodollars++; },
+    body => { body.captureCoverage.incomplete = 0; },
+    body => { body.captureCoverage.studyStatus = 'complete'; },
+    body => { body.captureCoverage.incompletePairs[0].incompleteArms = ['candidate']; },
+  ]) {
+    const changed = structuredClone(reportBody);
+    mutate(changed);
+    assert.throws(() => prepare(C.seal(changed), eligible[0]), /Deferred capture/);
+  }
+  const cases = eligible.toReversed().map((row, i) => {
+    const inventoryFile = 'inventory-' + i + '.json';
+    fs.writeFileSync(path.join(inventories, inventoryFile), inventoryBytes);
+    return { observationLogHash: row.log.sha256, inventoryFile, inventorySha256 };
+  });
+  const coverage = report.observations.map(row => ({ observationLogHash: row.log.sha256, status: row.captureStatus }));
+  const manifest = { v: 2, planHash: plan.hash, reportHash: report.hash, coverage, cases };
+  const file = path.join(input.root, 'manifest.json');
+  const output = path.join(input.root, 'batch');
+  function batch(value) {
+    const text = JSON.stringify(value);
+    fs.writeFileSync(file, text);
+    return prepareBatch(archive, inventories, file, C.hashText(text), output);
+  }
+  assert.throws(() => batch({ ...manifest, cases: cases.slice(1) }), /every planned observation/);
+  assert.throws(() => batch({ ...manifest, coverage: coverage.slice(1) }), /scheduled coverage/);
+  const result = batch(manifest);
+  assert.deepEqual(result.coverage, coverage);
+  assert.deepEqual(result.captureCoverage, { scheduled: 4, complete: 3, incomplete: 1, studyStatus: 'incomplete',
+    incompletePairs: [{ provider: 'openai', sampleId: 'sample', repetition: 1, incompleteArms: ['baseline'] }] });
+  assert.deepEqual(result.cases.map(row => row.observationLogHash), cases.map(row => row.observationLogHash));
+  input.attachments.delete(partial.stages.analyzer.response.sha256);
+  assert.throws(() => prepare(report, eligible[0]), /evidence missing/);
+});
 
 test('batch command verifies all reviewed cases, publishes blinded requests in manifest order and rejects incomplete output', async t => {
   const { prepareBatch } = require('../tools/maintenance-prepare-claim-regrade');
