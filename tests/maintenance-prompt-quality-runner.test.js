@@ -13,7 +13,7 @@ const { AUTHORIZATION_PURPOSE, checkAuthorization, strictCanonicalJson } = requi
 const { runBoundPromptQuality, runPromptQualityRehearsal, prepareArchivedClaimReview } = require('../tools/maintenance-prompt-quality-runner');
 const { checkAnalyzerHeadings, readQualityResponse, independentRequest, validateQualityRequest, addAnalyzerHeadingContext } = require('../tools/maintenance-prompt-quality-provider');
 const { createPromptQualityPlan, createPromptQualityProtocol } = require('../tools/maintenance-prompt-quality');
-const { gradeFindings, makeGradingPassages } = require('../tools/maintenance-prompt-quality-checklist');
+const { gradeFindings, gradeClaimIdFindings, makeGradingPassages } = require('../tools/maintenance-prompt-quality-checklist');
 const { createQualityFixture } = require('./maintenance-prompt-quality-fixtures');
 
 const HEADINGS = [
@@ -775,6 +775,30 @@ test('continued archive verifies all scheduled evidence and prepares only comple
     const legacyBody = JSON.parse(fs.readFileSync(path.join(output, legacy.requestFile), 'utf8'));
     assert.equal(Object.hasOwn(legacyBody, 'response_format'), false);
     assert.notEqual(row.requestSha256, legacy.requestSha256);
+  }
+  const fixedManifest = { ...manifest, v: 4, citationFormat: 'fixed-verdict-order' };
+  const fixedOutput = path.join(input.root, 'fixed-verdict-batch');
+  for (const [invalid, error] of [
+    [{ ...manifest, v: 4 }, /Unexpected review manifest fields/],
+    [{ ...fixedManifest, v: 3 }, /Unsupported review manifest version or citation format/],
+    [{ ...strictManifest, v: 4 }, /Unsupported review manifest version or citation format/],
+  ]) {
+    assert.throws(() => batch(invalid, fixedOutput), error);
+    assert.equal(fs.existsSync(fixedOutput), false);
+  }
+  const fixed = batch(fixedManifest, fixedOutput);
+  assert.equal(fixed.citationFormat, fixedManifest.citationFormat);
+  assert.equal(fixed.manifestSha256, C.hashText(JSON.stringify(fixedManifest)));
+  assert.deepEqual(fixed.captureCoverage, strict.captureCoverage);
+  assert.deepEqual(fixed.coverage, strict.coverage);
+  assert.deepEqual(fixed.cases.map(row => row.observationLogHash), cases.map(row => row.observationLogHash));
+  for (const [index, row] of fixed.cases.entries()) {
+    const serialized = fs.readFileSync(path.join(fixedOutput, row.requestFile), 'utf8');
+    assert.equal(C.hashText(serialized), row.requestSha256);
+    assert.notEqual(row.requestSha256, strict.cases[index].requestSha256);
+    const { strict: enabled, schema } = JSON.parse(serialized).response_format.json_schema;
+    assert.equal(enabled, true);
+    assert.deepEqual(Object.keys(schema.properties.claims.items.properties), ['id', 'verdict', 'sourcePassage']);
   }
   input.attachments.delete(partial.stages.analyzer.response.sha256);
   assert.throws(() => prepare(report, eligible[0]), /evidence missing/);
@@ -1662,5 +1686,142 @@ test('strict Luna citation domains stay case-specific for recorded cookie and ve
     assert.deepEqual(analyzerId.enum, [analyzer.id]);
     assert.deepEqual(claimId.enum, [claim.id]);
     assert.deepEqual(checkpoint.enum, [checkpointId]);
+  }
+});
+
+test('fixed verdict claims use one ordered schema and preserve archived grading and receipt binding', t => {
+  const f = archivedClaimReviewFixture(t);
+  const citationFormat = 'fixed-verdict-order';
+  const review = f.prepare(f.inventory, { citationFormat });
+  const body = JSON.parse(review.request.body);
+  const user = JSON.parse(body.messages[1].content);
+  assert.match(body.messages[0].content, /id, verdict, and sourcePassage in that order/);
+  assert.doesNotMatch(body.messages[0].content, /"verdict"\s*:\s*"supported"/);
+  const checkpointIds = JSON.parse(user.checklist).items.map(row => row.id);
+  const { type, json_schema: format } = body.response_format;
+  const { schema, strict } = format;
+  const claim = schema.properties.claims.items;
+  const checkpoint = schema.properties.checkpoints.items;
+  assert.equal(type, 'json_schema');
+  assert.equal(strict, true);
+  assert.equal(claim.type, 'object');
+  assert.equal(claim.additionalProperties, false);
+  assert.equal(Object.hasOwn(claim, 'anyOf'), false);
+  const claimFields = ['id', 'verdict', 'sourcePassage'];
+  assert.deepEqual(Object.keys(claim.properties), claimFields);
+  assert.deepEqual(claim.required, claimFields);
+  assert.deepEqual(claim.properties.id, { $ref: '#/$defs/claimId' });
+  assert.equal(claim.properties.verdict.type, 'string');
+  assert.deepEqual(new Set(claim.properties.verdict.enum), new Set(['supported', 'inaccurate', 'fabricated', 'silence']));
+  const nullableRef = name => ({ anyOf: [{ $ref: '#/$defs/' + name }, { type: 'null' }] });
+  assert.deepEqual(claim.properties.sourcePassage, nullableRef('sourceId'));
+  assert.deepEqual(checkpoint.properties, {
+    id: { $ref: '#/$defs/checkpointId' }, analyzerPassage: nullableRef('analyzerId'),
+  });
+  assert.deepEqual(schema.$defs, {
+    claimId: { type: 'string', enum: user.claims.map(row => row.id) },
+    sourceId: { type: 'string', enum: user.sourcePassages.map(row => row.id) },
+    analyzerId: { type: 'string', enum: user.analyzerPassages.map(row => row.id) },
+    checkpointId: { type: 'string', enum: checkpointIds },
+  });
+
+  const call = {
+    provider: 'openai', stage: 'independent', model: 'gpt-6-luna', pricing: f.plan.pricing.independent,
+    findingsFormat: 'claim-ids', reasoningEffort: 'low', citationFormat, review: user, checkpointIds,
+  };
+  assert.doesNotThrow(() => validateQualityRequest(review.request, call));
+  for (const mutate of [
+    request => { request.response_format.json_schema.schema.properties.claims.items.properties.verdict.enum.pop(); },
+    request => { request.response_format.json_schema.schema.$defs.sourceId.enum = [f.compound.id]; },
+    request => {
+      const item = request.response_format.json_schema.schema.properties.claims.items;
+      const { id, verdict, sourcePassage } = item.properties;
+      item.properties = { verdict, id, sourcePassage };
+    },
+  ]) {
+    const changed = structuredClone(body);
+    mutate(changed);
+    assert.throws(() => validateQualityRequest({ ...review.request, body: JSON.stringify(changed) }, call));
+  }
+
+  const capture = f.response(review);
+  const grade = review.gradeCapturedResponse(capture);
+  assert.equal(grade.requestSha256, C.hashText(review.request.body));
+  assert.equal(grade.responseSha256, C.hashText(capture.delivery.response.toString('utf8')));
+  for (const previous of [f.prepare(), f.prepare(f.inventory, { citationFormat: 'strict-source-ids' })]) {
+    const priorCapture = f.response(previous);
+    assert.deepEqual(previous.gradeCapturedResponse(priorCapture).independentGrade, grade.independentGrade);
+    assert.throws(() => validateQualityRequest(previous.request, call));
+    assert.throws(() => review.gradeCapturedResponse(priorCapture), /does not match the prepared request and response/);
+    assert.throws(() => previous.gradeCapturedResponse(capture), /does not match the prepared request and response/);
+  }
+});
+
+test('fixed verdict captures still enforce verdict-specific citations and checkpoint namespaces', t => {
+  const f = archivedClaimReviewFixture(t);
+  const review = f.prepare(f.inventory, { citationFormat: 'fixed-verdict-order' });
+  const sourceId = f.findings.claims[0].sourcePassage;
+  const valid = review.gradeCapturedResponse(f.response(review)).independentGrade;
+  assert.deepEqual(valid.findings.claims.map(({ verdict }) => verdict), ['supported', 'fabricated', 'silence', 'inaccurate']);
+  const citedFabrication = structuredClone(f.findings);
+  citedFabrication.claims[1].sourcePassage = sourceId;
+  citedFabrication.checkpoints[0].analyzerPassage = null;
+  const { independentGrade } = review.gradeCapturedResponse(f.response(review, citedFabrication));
+  assert.equal(independentGrade.fabrications, 1);
+  assert.equal(independentGrade.completeness, 0);
+  for (const [mutate, error] of [
+    [reply => { reply.claims[0].sourcePassage = null; }, /Invalid independent claim source evidence/],
+    [reply => { reply.claims[3].sourcePassage = null; }, /Invalid independent claim source evidence/],
+    [reply => { reply.claims[2].sourcePassage = sourceId; }, /Invalid independent claim source evidence/],
+    [reply => { reply.claims[0].sourcePassage = f.compound.id; }, /Invalid independent evidence passage ID/],
+    [reply => { reply.checkpoints[0].analyzerPassage = sourceId; }, /Invalid independent evidence passage ID/],
+    [reply => { reply.claims[0].verdict = 'unknown'; }, /Invalid or repeated reviewed claim ID or verdict/],
+  ]) {
+    const invalid = structuredClone(f.findings);
+    mutate(invalid);
+    const receipt = f.response(review, invalid);
+    const result = review.gradeCapturedResponse(receipt);
+    assert.equal(result.independentGrade, null);
+    assert.match(result.independentGradeError, error);
+    assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 20 });
+    assert.equal(result.responseSha256, C.hashText(receipt.delivery.response.toString('utf8')));
+  }
+});
+
+test('fixed verdict schema and offline grader accept sourced Library of Congress findings', () => {
+  // Reduced from the saved strict regrade inputs, cases 001 and 003.
+  const examples = [
+    {
+      claim: { id: 'c14', proposition: 'Users can opt out of cookies through browser settings.', analyzerPassages: ['a16'] },
+      source: { id: 's33', text: 'If you do not want cookies transferred to your computer, you may opt out <https://usa.gov/optout-instructions> by changing your browser options.' },
+      analyzer: { id: 'a16', heading: '🔴 OPT-OUT RIGHTS', text: 'Users can opt out of cookies via browser settings; some features may not work without them.' },
+    },
+    {
+      claim: { id: 'c9', proposition: 'Raw web metrics data is generally kept for five years to improve site performance.', analyzerPassages: ['a8'] },
+      source: { id: 's32', text: 'The raw data is generally retained for five years to help improve website performance.' },
+      analyzer: { id: 'a8', heading: '📥 WHAT THEY COLLECT', text: 'Web metrics raw data is generally kept for five years to improve site performance.' },
+    },
+  ];
+  for (const { claim, source, analyzer } of examples) {
+    const checkpointId = 'fixture-checkpoint';
+    const checkpoint = { id: checkpointId, sourceQuote: source.text };
+    const review = { claims: [claim], sourcePassages: [source], analyzerPassages: [analyzer] };
+    const checklist = JSON.stringify({ items: [checkpoint] });
+    const settings = { provider: 'openai', stage: 'independent', findingsFormat: 'claim-ids',
+      citationFormat: 'fixed-verdict-order', reasoningEffort: 'low', checkpointIds: [checkpointId], review };
+    const request = independentRequest('gpt-6-luna', 8000, 'Grade the supplied evidence.', source.text,
+      'Evaluate factual claims.', analyzer.text, checklist, settings);
+    const { $defs, properties } = JSON.parse(request.body).response_format.json_schema.schema;
+    assert.deepEqual($defs.claimId.enum, [claim.id]);
+    assert.deepEqual($defs.sourceId.enum, [source.id]);
+    assert.ok(properties.claims.items.properties.verdict.enum.includes('supported'));
+
+    const findings = { v: 3, claims: [{ id: claim.id, verdict: 'supported', sourcePassage: source.id }],
+      checkpoints: [{ id: checkpointId, analyzerPassage: analyzer.id }] };
+    const grade = gradeClaimIdFindings(JSON.stringify(findings),
+      { text: source.text, checkpoints: new Map([[checkpointId, checkpoint]]) }, review);
+    assert.equal(grade.accuracy, 1);
+    assert.deepEqual(grade.findings.claims[0], { id: claim.id, proposition: claim.proposition,
+      analyzerEvidence: [analyzer], verdict: 'supported', sourceQuote: source.text });
   }
 });

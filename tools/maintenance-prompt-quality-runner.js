@@ -18,7 +18,7 @@ const {
 } = require('./maintenance-prompt-quality');
 const {
   independentRequest, validateQualityRequest, readQualityResponse, readIndependentGrade, checkAnalyzerHeadings,
-  addAnalyzerHeadingContext, MAX_RESPONSE_BYTES, STRICT_CITATION_FORMAT,
+  addAnalyzerHeadingContext, MAX_RESPONSE_BYTES, STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT,
 } = require('./maintenance-prompt-quality-provider');
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -451,7 +451,7 @@ function verifyDeferredCapture(report, plan, attachments) {
 // Archived claim review prepares request bytes and scores an already captured
 // receipt. It does not open credentials, a transport, or an evaluation journal.
 function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, attachments, citationFormat }) {
-  requireThat(citationFormat === undefined || citationFormat === STRICT_CITATION_FORMAT,
+  requireThat([undefined, STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT].includes(citationFormat),
     'Unsupported archived claim citation format');
   const bound = validateArchivedPromptQualityPlan(plan, approvedPlanHash);
   const { protocol } = bound;

@@ -10,7 +10,10 @@ const { parseUnambiguousJson } = require('./maintenance-observed-live-transport'
 const { validateArchivedPromptQualityPlan } = require('./maintenance-prompt-quality');
 const { promptQualityLiveJournalDirectory } = require('./maintenance-prompt-quality-live');
 const { openArchivedClaimReview } = require('./maintenance-prompt-quality-runner');
-const { STRICT_CITATION_FORMAT } = require('./maintenance-prompt-quality-provider');
+const { STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT } = require('./maintenance-prompt-quality-provider');
+
+// Earlier manifests must continue to select the original request bytes.
+const citationFormats = new Map([[3, STRICT_CITATION_FORMAT], [4, FIXED_VERDICT_FORMAT]]);
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const parse = bytes => parseUnambiguousJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -47,13 +50,11 @@ function protectOutput(output, inputRoots) {
 
 function validateCases(manifest, plan, report) {
   const continued = plan.protocol.analyzerOutputLimitPolicy === 'continue';
-  // V1 and V2 manifests must reproduce the original request bytes. Only V3
-  // selects structured citations, as part of the digest-pinned manifest.
-  const strict = manifest.v === 3;
-  const fields = ['cases', ...(strict ? ['citationFormat'] : []), ...(continued ? ['coverage'] : []),
+  const citationFormat = citationFormats.get(manifest.v);
+  const fields = ['cases', ...(citationFormat ? ['citationFormat'] : []), ...(continued ? ['coverage'] : []),
     'planHash', 'reportHash', 'v'];
   assert.deepEqual(Object.keys(manifest).sort(), fields, 'Unexpected review manifest fields');
-  assert.ok(strict ? manifest.citationFormat === STRICT_CITATION_FORMAT : manifest.v === (continued ? 2 : 1),
+  assert.ok(citationFormat ? manifest.citationFormat === citationFormat : manifest.v === (continued ? 2 : 1),
     'Unsupported review manifest version or citation format');
   assert.ok(C.isHash(manifest.planHash) && manifest.planHash === plan.hash &&
     C.isHash(manifest.reportHash) && manifest.reportHash === report.hash && report.hash === C.bodyHash(report) &&
@@ -147,7 +148,7 @@ function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expect
     });
     const result = C.seal({ v: manifest.v, kind: 'archived-claim-review-case-map', planHash: manifest.planHash,
       reportHash: manifest.reportHash, manifestSha256: expectedManifestSha256,
-      ...(manifest.v === 3 && { citationFormat: manifest.citationFormat }),
+      ...(manifest.citationFormat && { citationFormat: manifest.citationFormat }),
       ...(continued && { coverage: manifest.coverage, captureCoverage: report.captureCoverage }), cases });
     fs.writeFileSync(path.join(temp, 'case-map.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     fs.renameSync(temp, output);
