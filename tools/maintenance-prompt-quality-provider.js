@@ -10,6 +10,7 @@ const { requestBytes } = require('./release-class');
 const MAX_REQUEST_BYTES = 1000000; // Match the fixed provider transport.
 const MAX_RESPONSE_BYTES = 1048576;
 const OPENAI_ENDPOINT = 'https://api.openai.com/v1/chat/completions';
+const STRICT_CITATION_FORMAT = 'strict-source-ids';
 const RISK_HEADING = '🧭 RISK LEVEL';
 const HEADINGS = [
   '🧭 BOTTOM LINE', RISK_HEADING, '📥 WHAT THEY COLLECT', '🔴 DATA SELLING & SHARING',
@@ -72,6 +73,79 @@ function isLowReasoningLuna(call) {
     ['numbered-passages', 'claim-ids'].includes(call.findingsFormat) && call.reasoningEffort === 'low';
 }
 
+function strictObjectSchema(properties) {
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+function strictCitationResponseFormat(call) {
+  if (call.citationFormat === undefined) return undefined;
+  requireThat(call.citationFormat === STRICT_CITATION_FORMAT && call.findingsFormat === 'claim-ids' && isLowReasoningLuna(call),
+    'Unsupported independent citation format');
+
+  const ids = {
+    claimId: call.review?.claims?.map(row => row.id),
+    sourceId: call.review?.sourcePassages?.map(row => row.id),
+    analyzerId: call.review?.analyzerPassages?.map(row => row.id),
+    checkpointId: call.checkpointIds,
+  };
+  const evidenceEnums = Object.values(ids);
+  requireThat(evidenceEnums.every(values => Array.isArray(values) && values.length > 0 &&
+    [...values].every(identifier) && new Set(values).size === values.length),
+  'Strict citation format requires unique, verified claim, passage and checkpoint IDs');
+
+  const verdictsWithSource = ['supported', 'inaccurate'];
+  const definitions = Object.fromEntries(Object.entries(ids).map(([name, values]) => [name, { type: 'string', enum: values }]));
+  const reference = name => ({ $ref: '#/$defs/' + name });
+  const nullSchema = { type: 'null' };
+  const nullable = schema => ({ anyOf: [schema, nullSchema] });
+  const schema = {
+    ...strictObjectSchema({
+      v: { type: 'integer', const: 3 },
+      claims: {
+        type: 'array',
+        items: {
+          anyOf: [
+            // Structured Outputs expects a different first property for each object alternative.
+            strictObjectSchema({
+              verdict: { type: 'string', enum: verdictsWithSource },
+              id: reference('claimId'),
+              sourcePassage: reference('sourceId'),
+            }),
+            strictObjectSchema({
+              id: reference('claimId'),
+              verdict: { type: 'string', const: 'fabricated' },
+              sourcePassage: nullable(reference('sourceId')),
+            }),
+            strictObjectSchema({
+              sourcePassage: nullSchema,
+              verdict: { type: 'string', const: 'silence' },
+              id: reference('claimId'),
+            }),
+          ],
+        },
+      },
+      checkpoints: {
+        type: 'array',
+        items: strictObjectSchema({ id: reference('checkpointId'), analyzerPassage: nullable(reference('analyzerId')) }),
+      },
+    }),
+    $defs: definitions,
+  };
+  const enumerations = [...evidenceEnums, verdictsWithSource];
+  const stringLength = strings => strings.reduce((total, value) => total + value.length, 0);
+  const propertyAndConstantNames = [
+    ...schema.required, ...Object.keys(definitions),
+    ...schema.properties.claims.items.anyOf.flatMap(branch => branch.required),
+    ...schema.properties.checkpoints.items.required, 'fabricated', 'silence',
+  ];
+  // Structured Outputs limits the schema's enum cardinality and string length.
+  requireThat(enumerations.flat().length <= 1000 &&
+    enumerations.every(values => values.length <= 250 || stringLength(values) <= 15000) &&
+    stringLength([...propertyAndConstantNames, ...enumerations.flat()]) <= 120000,
+  'Strict citation format exceeds Structured Outputs schema limits');
+  return { type: 'json_schema', json_schema: { name: 'claim_id_findings', strict: true, schema } };
+}
+
 function addAnalyzerHeadingContext(passages) {
   let heading = null;
   return passages.map(passage => {
@@ -82,6 +156,7 @@ function addAnalyzerHeadingContext(passages) {
 }
 
 function independentRequest(model, maxOutputTokens, prompt, sourceText, rubric, summary, checklist, settings = {}) {
+  const responseFormat = strictCitationResponseFormat({ ...settings, model });
   let user = { sourceText, rubric, summary, ...(checklist && { checklist }) };
   let instructions = checklist ? FIXED_INSTRUCTIONS : null;
   if (settings.findingsFormat === 'numbered-passages') {
@@ -91,6 +166,9 @@ function independentRequest(model, maxOutputTokens, prompt, sourceText, rubric, 
   if (settings.findingsFormat === 'claim-ids') {
     user = { ...settings.review, rubric, checklist };
     instructions = CLAIM_ID_INSTRUCTIONS;
+    if (responseFormat) {
+      instructions += ' A claim’s Analyzer anchors show where the summary made the claim. Read the original policy in sourcePassages to decide the verdict and select its evidence. Use analyzerPassages for checkpoint coverage.';
+    }
   }
   return {
     url: OPENAI_ENDPOINT,
@@ -100,6 +178,7 @@ function independentRequest(model, maxOutputTokens, prompt, sourceText, rubric, 
       max_completion_tokens: maxOutputTokens,
       service_tier: 'default',
       ...(settings.findingsFormat && { reasoning_effort: settings.reasoningEffort }),
+      ...(responseFormat && { response_format: responseFormat }),
       messages: [
         { role: 'system', content: instructions ? prompt + '\n' + instructions : prompt },
         { role: 'user', content: canonicalJson(user) },
@@ -121,12 +200,15 @@ function validateQualityRequest(captured, call) {
   if (independent) fields.push('service_tier');
   const lowReasoning = isLowReasoningLuna(call);
   if (lowReasoning) fields.push('reasoning_effort');
+  const responseFormat = strictCitationResponseFormat(call);
+  if (responseFormat) fields.push('response_format');
   const roles = anthropic ? ['user'] : ['system', 'user'];
   requireThat(exact(body, fields) && bytes.length > 0 && bytes.length <= MAX_REQUEST_BYTES &&
     body.model === call.model && body[outputField] === call.pricing.maxOutputTokens &&
     headers['content-type'] === 'application/json' && (!anthropic || headers['anthropic-version'] === '2023-06-01') &&
     (!anthropic || text(body.system)) && (!independent || body.service_tier === 'default') &&
     (!lowReasoning || body.reasoning_effort === call.reasoningEffort) &&
+    (!responseFormat || JSON.stringify(body.response_format) === JSON.stringify(responseFormat)) &&
     Array.isArray(body.messages) && body.messages.length === roles.length &&
     body.messages.every((message, index) => exact(message, ['role', 'content']) &&
       message.role === roles[index] && text(message.content)),
@@ -256,4 +338,4 @@ function checkAnalyzerHeadings(summary, version = 1) {
 }
 
 module.exports = { independentRequest, validateQualityRequest, readQualityResponse,
-  readIndependentGrade, checkAnalyzerHeadings, addAnalyzerHeadingContext, MAX_RESPONSE_BYTES };
+  readIndependentGrade, checkAnalyzerHeadings, addAnalyzerHeadingContext, MAX_RESPONSE_BYTES, STRICT_CITATION_FORMAT };

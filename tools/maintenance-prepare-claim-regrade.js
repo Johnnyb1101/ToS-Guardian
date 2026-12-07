@@ -10,6 +10,7 @@ const { parseUnambiguousJson } = require('./maintenance-observed-live-transport'
 const { validateArchivedPromptQualityPlan } = require('./maintenance-prompt-quality');
 const { promptQualityLiveJournalDirectory } = require('./maintenance-prompt-quality-live');
 const { openArchivedClaimReview } = require('./maintenance-prompt-quality-runner');
+const { STRICT_CITATION_FORMAT } = require('./maintenance-prompt-quality-provider');
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const parse = bytes => parseUnambiguousJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -46,9 +47,15 @@ function protectOutput(output, inputRoots) {
 
 function validateCases(manifest, plan, report) {
   const continued = plan.protocol.analyzerOutputLimitPolicy === 'continue';
-  const fields = continued ? ['cases', 'coverage', 'planHash', 'reportHash', 'v'] : ['cases', 'planHash', 'reportHash', 'v'];
+  // V1 and V2 manifests must reproduce the original request bytes. Only V3
+  // selects structured citations, as part of the digest-pinned manifest.
+  const strict = manifest.v === 3;
+  const fields = ['cases', ...(strict ? ['citationFormat'] : []), ...(continued ? ['coverage'] : []),
+    'planHash', 'reportHash', 'v'];
   assert.deepEqual(Object.keys(manifest).sort(), fields, 'Unexpected review manifest fields');
-  assert.ok(manifest.v === (continued ? 2 : 1) && C.isHash(manifest.planHash) && manifest.planHash === plan.hash &&
+  assert.ok(strict ? manifest.citationFormat === STRICT_CITATION_FORMAT : manifest.v === (continued ? 2 : 1),
+    'Unsupported review manifest version or citation format');
+  assert.ok(C.isHash(manifest.planHash) && manifest.planHash === plan.hash &&
     C.isHash(manifest.reportHash) && manifest.reportHash === report.hash && report.hash === C.bodyHash(report) &&
     report.planHash === plan.hash && report.protocolHash === plan.protocol.hash && plan.protocol.mode === 'observed' &&
     report.kind === 'maintenance-prompt-quality-run-report' && report.origin === 'captured-runtime', 'Manifest does not bind the observed plan and captured report');
@@ -121,7 +128,7 @@ function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expect
   const evidencePaths = localPaths(refs.map(ref => path.join(evidence, ref.sha256)));
   for (const [i, ref] of refs.entries()) attachments.set(ref.sha256, checkedBytes(evidencePaths[i], ref.sha256, ref.bytes));
   const prepare = openArchivedClaimReview({ plan, approvedPlanHash: manifest.planHash, report,
-    archivedReportHash: manifest.reportHash, attachments });
+    archivedReportHash: manifest.reportHash, attachments, citationFormat: manifest.citationFormat });
   const inventoryPaths = manifest.cases.length ? localPaths(manifest.cases.map(item => path.join(inventories, item.inventoryFile))) : [];
   const temp = fs.mkdtempSync(path.join(path.dirname(output), '.claim-regrade-'));
   try {
@@ -140,6 +147,7 @@ function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expect
     });
     const result = C.seal({ v: manifest.v, kind: 'archived-claim-review-case-map', planHash: manifest.planHash,
       reportHash: manifest.reportHash, manifestSha256: expectedManifestSha256,
+      ...(manifest.v === 3 && { citationFormat: manifest.citationFormat }),
       ...(continued && { coverage: manifest.coverage, captureCoverage: report.captureCoverage }), cases });
     fs.writeFileSync(path.join(temp, 'case-map.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     fs.renameSync(temp, output);

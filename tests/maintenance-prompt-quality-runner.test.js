@@ -735,10 +735,10 @@ test('continued archive verifies all scheduled evidence and prepares only comple
   const manifest = { v: 2, planHash: plan.hash, reportHash: report.hash, coverage, cases };
   const file = path.join(input.root, 'manifest.json');
   const output = path.join(input.root, 'batch');
-  function batch(value) {
+  function batch(value, destination = output) {
     const text = JSON.stringify(value);
     fs.writeFileSync(file, text);
-    return prepareBatch(archive, inventories, file, C.hashText(text), output);
+    return prepareBatch(archive, inventories, file, C.hashText(text), destination);
   }
   assert.throws(() => batch({ ...manifest, cases: cases.slice(1) }), /every planned observation/);
   assert.throws(() => batch({ ...manifest, coverage: coverage.slice(1) }), /scheduled coverage/);
@@ -747,6 +747,35 @@ test('continued archive verifies all scheduled evidence and prepares only comple
   assert.deepEqual(result.captureCoverage, { scheduled: 4, complete: 3, incomplete: 1, studyStatus: 'incomplete',
     incompletePairs: [{ provider: 'openai', sampleId: 'sample', repetition: 1, incompleteArms: ['baseline'] }] });
   assert.deepEqual(result.cases.map(row => row.observationLogHash), cases.map(row => row.observationLogHash));
+  const strictManifest = { ...manifest, v: 3, citationFormat: 'strict-source-ids' };
+  const strictOutput = path.join(input.root, 'strict-batch');
+  for (const [invalid, error] of [
+    [{ ...manifest, v: 3 }, /Unexpected review manifest fields/],
+    [{ ...strictManifest, v: 2 }, /Unexpected review manifest fields/],
+    [{ ...strictManifest, citationFormat: 'unknown' }, /Unsupported review manifest version or citation format/],
+    [{ ...strictManifest, coverage: coverage.slice(1) }, /scheduled coverage/],
+    [{ ...strictManifest, cases: cases.slice(1) }, /every planned observation/],
+    [{ ...strictManifest, cases: [{ ...cases[0], observationLogHash: partial.log.sha256 }, ...cases.slice(1)] },
+      /repeated or unbound observation/],
+  ]) {
+    assert.throws(() => batch(invalid, strictOutput), error);
+    assert.equal(fs.existsSync(strictOutput), false);
+  }
+  const strict = batch(strictManifest, strictOutput);
+  assert.equal(strict.citationFormat, strictManifest.citationFormat);
+  assert.equal(strict.manifestSha256, C.hashText(JSON.stringify(strictManifest)));
+  assert.deepEqual(strict.captureCoverage, result.captureCoverage);
+  assert.deepEqual(strict.coverage, result.coverage);
+  assert.deepEqual(strict.cases.map(row => row.observationLogHash), cases.map(row => row.observationLogHash));
+  for (const [index, row] of strict.cases.entries()) {
+    const serialized = fs.readFileSync(path.join(strictOutput, row.requestFile), 'utf8');
+    assert.equal(C.hashText(serialized), row.requestSha256);
+    assert.equal(JSON.parse(serialized).response_format.json_schema.strict, true);
+    const legacy = result.cases[index];
+    const legacyBody = JSON.parse(fs.readFileSync(path.join(output, legacy.requestFile), 'utf8'));
+    assert.equal(Object.hasOwn(legacyBody, 'response_format'), false);
+    assert.notEqual(row.requestSha256, legacy.requestSha256);
+  }
   input.attachments.delete(partial.stages.analyzer.response.sha256);
   assert.throws(() => prepare(report, eligible[0]), /evidence missing/);
 });
@@ -805,7 +834,9 @@ test('batch command verifies all reviewed cases, publishes blinded requests in m
   for (const record of map.cases) {
     const request = fs.readFileSync(path.join(output, record.requestFile), 'utf8');
     assert.equal(C.hashText(request), record.requestSha256);
-    const content = JSON.parse(JSON.parse(request).messages[1].content);
+    const body = JSON.parse(request);
+    assert.equal(Object.hasOwn(body, 'response_format'), false);
+    const content = JSON.parse(body.messages[1].content);
     assert.deepEqual(Object.keys(content).sort(), ['analyzerPassages', 'checklist', 'claims', 'rubric', 'sourcePassages']);
   }
   assert.throws(() => prepareBatch(archive, inventories, file, digest, output), /already exists/);
@@ -1509,4 +1540,127 @@ test('archived claim-ID review preserves malformed grades as ungraded with the c
   assert.equal(limit.independentGrade, null);
   assert.equal(limit.independentGradeError, 'Independent grader output limit reached');
   assert.equal(limit.usage.outputTokens, completionTokens);
+});
+
+test('strict archived claim review binds role-specific citation IDs and keeps legacy capture compatibility', t => {
+  const f = archivedClaimReviewFixture(t);
+  const legacy = f.prepare();
+  const review = f.prepare(f.inventory, { citationFormat: 'strict-source-ids' });
+  const body = JSON.parse(review.request.body);
+  const user = JSON.parse(body.messages[1].content);
+  const legacyBody = JSON.parse(legacy.request.body);
+  assert.equal(Object.hasOwn(legacyBody, 'response_format'), false);
+  assert.equal(body.messages[1].content, legacyBody.messages[1].content);
+  assert.notEqual(review.requestSha256, legacy.requestSha256);
+  assert.equal(review.requestSha256, C.hashText(review.request.body));
+
+  const format = body.response_format;
+  const schema = format.json_schema.schema;
+  const domains = schema.$defs;
+  assert.equal(format.type, 'json_schema');
+  assert.equal(format.json_schema.strict, true);
+  assert.deepEqual(domains.claimId, { type: 'string', enum: user.claims.map(row => row.id) });
+  assert.deepEqual(domains.sourceId, { type: 'string', enum: user.sourcePassages.map(row => row.id) });
+  assert.deepEqual(domains.analyzerId, { type: 'string', enum: user.analyzerPassages.map(row => row.id) });
+  const checkpointIds = JSON.parse(user.checklist).items.map(row => row.id);
+  assert.deepEqual(domains.checkpointId, { type: 'string', enum: checkpointIds });
+
+  const claimVariants = schema.properties.claims.items.anyOf.map(branch => branch.properties);
+  const firstProperties = claimVariants.map(properties => Object.keys(properties)[0]);
+  assert.equal(claimVariants.length, 3);
+  assert.equal(new Set(firstProperties).size, claimVariants.length);
+  const sourceRef = { $ref: '#/$defs/sourceId' };
+  const nullType = { type: 'null' };
+  const citationsFor = verdict => claimVariants.find(properties =>
+    properties.verdict.const === verdict || properties.verdict.enum?.includes(verdict)).sourcePassage;
+  assert.deepEqual(citationsFor('supported'), sourceRef);
+  assert.deepEqual(citationsFor('inaccurate'), sourceRef);
+  assert.deepEqual(citationsFor('fabricated').anyOf, [sourceRef, nullType]);
+  assert.deepEqual(citationsFor('silence'), nullType);
+  const checkpoint = schema.properties.checkpoints.items.properties;
+  assert.deepEqual(checkpoint.id, { $ref: '#/$defs/checkpointId' });
+  assert.deepEqual(checkpoint.analyzerPassage.anyOf, [{ $ref: '#/$defs/analyzerId' }, nullType]);
+
+  const call = {
+    provider: 'openai', stage: 'independent', model: 'gpt-6-luna', pricing: f.plan.pricing.independent,
+    findingsFormat: 'claim-ids', reasoningEffort: 'low', citationFormat: 'strict-source-ids', review: user, checkpointIds,
+  };
+  assert.doesNotThrow(() => validateQualityRequest(review.request, call));
+  for (const mutate of [
+    request => { delete request.response_format; },
+    request => { request.response_format.json_schema.strict = false; },
+    request => { request.response_format.json_schema.schema.$defs.sourceId.enum = [f.compound.id]; },
+    request => { request.response_format.json_schema.schema.$defs.analyzerId.enum.push('a999'); },
+  ]) {
+    const changed = structuredClone(body);
+    mutate(changed);
+    assert.throws(() => validateQualityRequest({ ...review.request, body: JSON.stringify(changed) }, call));
+  }
+
+  const legacyCapture = f.response(legacy);
+  const strictCapture = f.response(review);
+  assert.deepEqual(review.gradeCapturedResponse(strictCapture).independentGrade,
+    legacy.gradeCapturedResponse(legacyCapture).independentGrade);
+  assert.throws(() => review.gradeCapturedResponse(legacyCapture), /does not match the prepared request and response/);
+  assert.throws(() => legacy.gradeCapturedResponse(strictCapture), /does not match the prepared request and response/);
+});
+
+test('strict archived claim review retains offline verdict and checkpoint evidence checks', t => {
+  const f = archivedClaimReviewFixture(t);
+  const review = f.prepare(f.inventory, { citationFormat: 'strict-source-ids' });
+  const sourceId = f.findings.claims[0].sourcePassage;
+  for (const [reason, mutate] of [
+    ['missing supported evidence', reply => { reply.claims[0].sourcePassage = null; }],
+    ['missing inaccurate evidence', reply => { reply.claims[3].sourcePassage = null; }],
+    ['source evidence attached to silence', reply => { reply.claims[2].sourcePassage = sourceId; }],
+    ['Analyzer anchor used as a source citation', reply => { reply.claims[0].sourcePassage = f.compound.id; }],
+    ['unknown source ID', reply => { reply.claims[0].sourcePassage = 's999'; }],
+    ['source ID used as a checkpoint anchor', reply => { reply.checkpoints[0].analyzerPassage = sourceId; }],
+    ['unknown checkpoint ID', reply => { reply.checkpoints[0].id = 'unknown'; }],
+  ]) {
+    const invalid = structuredClone(f.findings);
+    mutate(invalid);
+    const result = review.gradeCapturedResponse(f.response(review, invalid));
+    assert.equal(result.independentGrade, null, reason);
+    assert.ok(result.independentGradeError, reason);
+    assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 20 });
+  }
+
+  const withContradiction = structuredClone(f.findings);
+  withContradiction.claims[1].sourcePassage = sourceId;
+  withContradiction.checkpoints[0].analyzerPassage = null;
+  const { independentGrade } = review.gradeCapturedResponse(f.response(review, withContradiction));
+  assert.equal(independentGrade.fabrications, 1);
+  assert.equal(independentGrade.completeness, 0);
+});
+
+test('strict Luna citation domains stay case-specific for recorded cookie and venue claims', () => {
+  const examples = [
+    {
+      claim: { id: 'c14', proposition: 'Users can opt out of cookies through browser settings.', analyzerPassages: ['a16'] },
+      source: { id: 's33', text: 'If you do not want cookies transferred to your computer, you may opt out <https://usa.gov/optout-instructions> by changing your browser options.' },
+      analyzer: { id: 'a16', heading: '🔴 OPT-OUT RIGHTS', text: 'Users can opt out of cookies via browser settings.' },
+      checkpointId: 'cookie-optout',
+    },
+    {
+      claim: { id: 'c24', proposition: 'Amsterdam courts handle disputes if discussion fails.', analyzerPassages: ['a27'] },
+      source: { id: 's56', text: 'Disputes that cannot be resolved in this way shall be subject to the exclusive jurisdiction of the courts of Amsterdam, The Netherlands.' },
+      analyzer: { id: 'a27', heading: '📌 OTHER IMPORTANT TERMS', text: "Disputes should first be resolved through discussion, otherwise they will be handled in Amsterdam's courts." },
+      checkpointId: 'law-and-venue',
+    },
+  ];
+  for (const { claim, source, analyzer, checkpointId } of examples) {
+    const review = { claims: [claim], sourcePassages: [source], analyzerPassages: [analyzer] };
+    const checklist = JSON.stringify({ items: [{ id: checkpointId, sourceQuote: source.text }] });
+    const settings = { provider: 'openai', stage: 'independent', findingsFormat: 'claim-ids', citationFormat: 'strict-source-ids', reasoningEffort: 'low',
+      checkpointIds: [checkpointId], review };
+    const request = independentRequest('gpt-6-luna', 8000, 'Grade the supplied evidence.', source.text,
+      'Evaluate factual claims.', analyzer.text, checklist, settings);
+    const { sourceId, analyzerId, claimId, checkpointId: checkpoint } =
+      JSON.parse(request.body).response_format.json_schema.schema.$defs;
+    assert.deepEqual(sourceId.enum, [source.id]);
+    assert.deepEqual(analyzerId.enum, [analyzer.id]);
+    assert.deepEqual(claimId.enum, [claim.id]);
+    assert.deepEqual(checkpoint.enum, [checkpointId]);
+  }
 });

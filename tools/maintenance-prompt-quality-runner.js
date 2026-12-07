@@ -18,7 +18,7 @@ const {
 } = require('./maintenance-prompt-quality');
 const {
   independentRequest, validateQualityRequest, readQualityResponse, readIndependentGrade, checkAnalyzerHeadings,
-  addAnalyzerHeadingContext, MAX_RESPONSE_BYTES,
+  addAnalyzerHeadingContext, MAX_RESPONSE_BYTES, STRICT_CITATION_FORMAT,
 } = require('./maintenance-prompt-quality-provider');
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -450,7 +450,9 @@ function verifyDeferredCapture(report, plan, attachments) {
 
 // Archived claim review prepares request bytes and scores an already captured
 // receipt. It does not open credentials, a transport, or an evaluation journal.
-function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, attachments }) {
+function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, attachments, citationFormat }) {
+  requireThat(citationFormat === undefined || citationFormat === STRICT_CITATION_FORMAT,
+    'Unsupported archived claim citation format');
   const bound = validateArchivedPromptQualityPlan(plan, approvedPlanHash);
   const { protocol } = bound;
   requireThat(protocol.v === 2 && protocol.independentJudge.model === 'gpt-6-luna' &&
@@ -468,7 +470,7 @@ function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedRepor
   }
   return ({ observationLogHash, inventoryBytes, reviewedInventorySha256 }) => prepareVerifiedClaimReview({
     bound, archivedReportHash, observation: observations.get(observationLogHash), observationLogHash,
-    attachments, inventoryBytes, reviewedInventorySha256,
+    attachments, inventoryBytes, reviewedInventorySha256, citationFormat,
   });
 }
 
@@ -477,7 +479,7 @@ function prepareArchivedClaimReview(options) {
 }
 
 function prepareVerifiedClaimReview({ bound, archivedReportHash, observation, observationLogHash,
-  attachments, inventoryBytes, reviewedInventorySha256 }) {
+  attachments, inventoryBytes, reviewedInventorySha256, citationFormat }) {
   const { protocol } = bound;
   requireThat(C.isHash(observationLogHash) && observation?.origin === 'captured-runtime',
     'Unique captured Analyzer observation required');
@@ -496,11 +498,12 @@ function prepareVerifiedClaimReview({ bound, archivedReportHash, observation, ob
   const analyzerPassages = addAnalyzerHeadingContext(passages.analyzerPassages);
   const inventory = readClaimInventory(utf8(inventoryBytes), analyzerOutput.sha256, analyzerPassages);
   const review = { sourcePassages: passages.sourcePassages, analyzerPassages, claims: inventory.claims };
-  const call = { ...callScope(null, 'independent', null, protocol, bound.pricing), findingsFormat: 'claim-ids' };
+  const call = { ...callScope(null, 'independent', null, protocol, bound.pricing), findingsFormat: 'claim-ids', review,
+    ...(citationFormat && { citationFormat, checkpointIds: [...sample.checkpoints.keys()] }) };
   const rubric = inputText(attachments, protocol.rubric, 'rubric');
   const prompt = inputText(attachments, protocol.independentJudge.prompt, 'independent judge prompt');
   const request = independentRequest(call.model, call.pricing.maxOutputTokens, prompt,
-    sample.text, rubric, summary, sample.checklistText, { ...call, review });
+    sample.text, rubric, summary, sample.checklistText, call);
   const { bytes } = validateQualityRequest(request, call);
   const binding = {
     planHash: bound.hash, archivedReportHash, observationLogHash, analyzerSha256: analyzerOutput.sha256,
