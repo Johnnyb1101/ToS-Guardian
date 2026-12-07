@@ -14,6 +14,7 @@ const { readSources } = require('../tools/maintenance-prompt-quality-runner');
 const { ANTHROPIC_INPUT_CHECK: anthropicInputCheck, createQualityFixture } = require('./maintenance-prompt-quality-fixtures');
 const historicalPair = require('./maintenance-prompt-quality-observed-builds.json');
 const materialPair = require('./maintenance-prompt-quality-material-builds.json');
+const clausePair = require('./maintenance-prompt-quality-clause-builds.json');
 
 const fixture = createQualityFixture();
 const guardedFixture = createQualityFixture(undefined, { checkAnthropicInput: true });
@@ -108,16 +109,16 @@ if (process.platform === 'win32') {
 }
 console.log('PASS prompt quality protocol, preregistration, release-scope isolation and plan checks');
 
-function createMaterialObservedFixture() {
+function createReviewedObservedFixture(pair = materialPair) {
   const fixture = createQualityFixture(undefined, { checkAnthropicInput: true, fixedChecklist: true, deferredClaims: true });
   const { spec } = fixture;
   spec.mode = 'observed';
-  spec.offlineComparisonHash = materialPair.offlineComparisonHash;
+  spec.offlineComparisonHash = pair.offlineComparisonHash;
   spec.builds = structuredClone(historicalPair.builds);
   spec.corpus.samples[0].provenance.method = 'official-capture';
-  // Both reviewed pairs share the same remaining release fields and runtime.
+  // The exact pairs share the remaining release fields and runtime with the historical fixture.
   for (const arm of ['baseline', 'candidate']) {
-    const { commit, artifact, configHash, analyzer, promptComposition, serverPipeline } = materialPair.builds[arm];
+    const { commit, artifact, configHash, analyzer, promptComposition, serverPipeline } = pair.builds[arm];
     const build = spec.builds[arm];
     Object.assign(build, { commit, artifact: structuredClone(artifact) });
     const { policy } = build.release.config;
@@ -129,7 +130,7 @@ function createMaterialObservedFixture() {
 }
 
 test('the reviewed material-terms pair admits an observed protocol with fixed checklists and claim IDs', () => {
-  const { spec, attachments } = createMaterialObservedFixture();
+  const { spec, attachments } = createReviewedObservedFixture();
   const protocol = Q.createPromptQualityProtocol(spec);
   assert.deepEqual(Q.validatePromptQualityProtocol(protocol), { valid: true, reasons: [] });
   assert.equal(protocol.v, 2);
@@ -152,34 +153,32 @@ test('continuing after an Analyzer output limit requires a newly signed deferred
   }
 });
 
-test('the reviewed material-terms pair plans only capture stages for both providers', {
-  skip: process.platform !== 'win32' && 'Local plan creation requires a verified Windows journal path',
-}, () => {
-  const { spec, pricing, planInput } = createMaterialObservedFixture();
-  const protocol = Q.createPromptQualityProtocol(spec);
-  pricing.independent.maxInputTokens = 1_050_000;
-  const journalDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-quality-material-'));
-  try {
-    const plan = Q.createPromptQualityPlan({ ...planInput, protocol, pricing, journalDirectory });
-    assert.deepEqual(Q.validatePromptQualityPlan(plan, plan.hash), plan);
-    assert.deepEqual(plan.calls.map(call => call.id), ['anthropic', 'openai'].flatMap(provider =>
-      ['baseline', 'candidate'].flatMap(arm =>
-        ['analyzer', 'critic', 'judge'].map(stage => [provider, arm, 'sample', 1, stage].join(':')))));
-    assert.deepEqual(fs.readdirSync(journalDirectory), []);
-  } finally { fs.rmdirSync(journalDirectory); }
-});
+for (const [name, pair] of [['material-terms', materialPair], ['clause-grounding', clausePair]]) {
+  test(`the reviewed ${name} pair plans only capture stages for both providers`, {
+    skip: process.platform !== 'win32' && 'Local plan creation requires a verified Windows journal path',
+  }, () => {
+    const { spec, pricing, planInput } = createReviewedObservedFixture(pair);
+    const protocol = Q.createPromptQualityProtocol(spec);
+    pricing.independent.maxInputTokens = 1_050_000;
+    const journalDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-quality-observed-'));
+    try {
+      const plan = Q.createPromptQualityPlan({ ...planInput, protocol, pricing, journalDirectory });
+      assert.deepEqual(Q.validatePromptQualityPlan(plan, plan.hash), plan);
+      assert.deepEqual(plan.calls.map(call => call.id), ['anthropic', 'openai'].flatMap(provider =>
+        ['baseline', 'candidate'].flatMap(arm =>
+          ['analyzer', 'critic', 'judge'].map(stage => [provider, arm, 'sample', 1, stage].join(':')))));
+      assert.deepEqual(fs.readdirSync(journalDirectory), []);
+    } finally { fs.rmdirSync(journalDirectory); }
+  });
+}
 
-test('the observed material-terms pair rejects the classifier digest, wrong builds, and earlier protocol shapes', () => {
-  const { spec } = createMaterialObservedFixture();
-  for (const digest of [
-    '7bd3009e865c63302c870c068c7aff4964e2d34be6c0891f223ab68c2762d9da',
-    '0'.repeat(64),
-  ]) {
+function assertExactObservedAdmission(spec, classifierHash, wrongPair) {
+  for (const digest of [classifierHash, '0'.repeat(64)]) {
     assert.throws(() => Q.createPromptQualityProtocol({ ...spec, offlineComparisonHash: digest }), /Unknown offline comparison/u);
   }
-  assert.throws(() => Q.createPromptQualityProtocol({ ...spec, offlineComparisonHash: historicalPair.offlineComparisonHash }),
+  assert.throws(() => Q.createPromptQualityProtocol({ ...spec, offlineComparisonHash: wrongPair.offlineComparisonHash }),
     /Invalid pinned baseline release/u);
-  assert.throws(() => Q.createPromptQualityProtocol({ ...spec, builds: historicalPair.builds }), /Invalid pinned baseline release/u);
+  assert.throws(() => Q.createPromptQualityProtocol({ ...spec, builds: wrongPair.builds }), /Invalid pinned baseline release/u);
   assert.throws(() => Q.createPromptQualityProtocol({ ...spec,
     builds: { baseline: spec.builds.candidate, candidate: spec.builds.baseline },
   }), /Invalid pinned baseline release/u);
@@ -206,12 +205,40 @@ test('the observed material-terms pair rejects the classifier digest, wrong buil
   assert.throws(() => Q.createPromptQualityProtocol({ ...legacy, mode: 'observed', builds: spec.builds,
     offlineComparisonHash: spec.offlineComparisonHash,
   }), /requires the fixed-checklist protocol/u);
-  delete spec.corpus.samples[0].checklist;
-  assert.throws(() => Q.createPromptQualityProtocol(spec), /Malformed or duplicate corpus sample/u);
+  const missingChecklist = structuredClone(spec);
+  delete missingChecklist.corpus.samples[0].checklist;
+  assert.throws(() => Q.createPromptQualityProtocol(missingChecklist), /Malformed or duplicate corpus sample/u);
+}
+
+test('the observed material-terms pair rejects the classifier digest, wrong builds, and earlier protocol shapes', () => {
+  const { spec } = createReviewedObservedFixture();
+  assertExactObservedAdmission(spec, '7bd3009e865c63302c870c068c7aff4964e2d34be6c0891f223ab68c2762d9da',
+    historicalPair);
+});
+
+test('the reviewed clause-grounding pair admits a fresh v2 observed protocol', () => {
+  const { spec, attachments } = createReviewedObservedFixture(clausePair);
+  const protocol = Q.createPromptQualityProtocol(spec);
+  assert.deepEqual(Q.validatePromptQualityProtocol(protocol), { valid: true, reasons: [] });
+  assert.equal(protocol.v, 2);
+  assert.equal(protocol.offlineComparisonHash, clausePair.offlineComparisonHash);
+  assert.equal(protocol.independentJudge.findingsFormat, 'claim-ids');
+  assert.ok(readSources(protocol, attachments).get('sample').checkpoints.has('email'));
+});
+
+test('the observed clause-grounding pair rejects the classifier digest, wrong builds, and earlier protocol shapes', () => {
+  const { spec } = createReviewedObservedFixture(clausePair);
+  const prior = createReviewedObservedFixture().spec;
+  assertExactObservedAdmission(spec, clausePair.classifierHash, prior);
+
+  const freshWithWrongBaseline = { ...spec.builds, baseline: prior.builds.baseline };
+  assert.throws(() => Q.createPromptQualityProtocol({ ...spec, builds: freshWithWrongBaseline }), /Invalid pinned baseline release/u);
+  const freshWithWrongCandidate = { ...spec.builds, candidate: prior.builds.baseline };
+  assert.throws(() => Q.createPromptQualityProtocol({ ...spec, builds: freshWithWrongCandidate }), /Invalid pinned candidate release/u);
 });
 
 test('observed material-terms corpus rejects reused URLs and bytes', () => {
-  const { spec } = createMaterialObservedFixture();
+  const { spec } = createReviewedObservedFixture();
   for (const [url, digest] of [
     // Global comparison, material classification, prior quality runs, and excluded capture.
     ['https://proton.me/legal/terms', 'bcce3938850e79a151bcd6c00f999826c7388b2e17afe0c962ef3c72ab60eb3e'],
@@ -220,14 +247,31 @@ test('observed material-terms corpus rejects reused URLs and bytes', () => {
     ['https://signal.org/legal/', '102d5799daf885dc767792e4e99ec0227971bfb4e1807d7bd9e084cc288b1bcd'],
     ['https://www.login.gov/policy/rules-of-use/', '0dbb01f84fa41f5d22c3d673bad150993c6b1af2665c5a3ad119004b0c806b2f'],
   ]) {
-    const changedUrl = structuredClone(spec);
-    changedUrl.corpus.samples[0].provenance.url = url + '?new=capture';
-    assert.throws(() => Q.createPromptQualityProtocol(changedUrl), /Offline comparison corpus cannot be reused/u, url);
-    const changedBytes = structuredClone(spec);
-    changedBytes.corpus.samples[0].source.sha256 = digest;
-    assert.throws(() => Q.createPromptQualityProtocol(changedBytes), /Offline comparison corpus cannot be reused/u, digest);
+    assertOfflineSourceRejected(spec, url, digest);
   }
 });
+
+test('observed clause-grounding corpus rejects reused URLs and bytes from the reviewed exclusions', () => {
+  const { spec } = createReviewedObservedFixture(clausePair);
+  for (const { url, sha256 } of clausePair.additionalOfflineSources) {
+    assertOfflineSourceRejected(spec, url, sha256);
+  }
+  assertOfflineSourceRejected(spec, 'https://proton.me/legal/terms',
+    'bcce3938850e79a151bcd6c00f999826c7388b2e17afe0c962ef3c72ab60eb3e');
+});
+
+function assertOfflineSourceRejected(spec, url, digest) {
+  const normalizedVariant = new URL(url);
+  normalizedVariant.hostname = normalizedVariant.hostname.replace(/^www\./u, '');
+  normalizedVariant.pathname = normalizedVariant.pathname.replace(/\/+$/u, '') + '/';
+  normalizedVariant.search = '?new=capture';
+  const changedUrl = structuredClone(spec);
+  changedUrl.corpus.samples[0].provenance.url = normalizedVariant.href;
+  assert.throws(() => Q.createPromptQualityProtocol(changedUrl), /Offline comparison corpus cannot be reused/u, url);
+  const changedBytes = structuredClone(spec);
+  changedBytes.corpus.samples[0].source.sha256 = digest;
+  assert.throws(() => Q.createPromptQualityProtocol(changedBytes), /Offline comparison corpus cannot be reused/u, digest);
+}
 
 test('the historical observed pair still admits fixed checklists with legacy grading', () => {
   const { spec } = createQualityFixture(undefined, { fixedChecklist: true });

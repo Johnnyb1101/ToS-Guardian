@@ -436,6 +436,144 @@ const OBSERVED_BUILD_PAIRS = new Map([
       }
     ]
   }],
+  ['c5d0fe6718d719f51df5bd5fd5c6243e22940c7080a36e440e869619c1eb2869', {
+    "requiredProtocolVersion": 2,
+    "builds": {
+      "baseline": {
+        "commit": "6f40c590abdb240f08286a89608a7f0594e09be1",
+        "artifact": {
+          "bytes": 267018240,
+          "manifestDigest": "sha256:074bcafca59bb3661e5e57d4e721e93ad4e6a537a06d967800099d455eab6768",
+          "sha256": "d5c1490ff3e42bcf414143ba1dc6f0092fb14f823e956f6a3e7669a15507bb44"
+        },
+        "configHash": "0cfeddc630e5b126917d8dd90ec877849489137f4dcc3e850acfce7629a04682"
+      },
+      "candidate": {
+        "commit": "3d8180c1458df7c4b9227dc0ce70a69b67b6a24d",
+        "artifact": {
+          "bytes": 267028480,
+          "manifestDigest": "sha256:1ce1702148b3b1c29426a0cc63a63e16e9c6c9d36f4aa8fd7643761f197fd72f",
+          "sha256": "59f746484f4b1c778ab74045733dc77134be32732994e0b17bd6f0b43895ab3f"
+        },
+        "configHash": "a779b06cc278ea8877e506676f2b785f6e30003b4fc9ae64bc3d37c70cdce9a2"
+      }
+    },
+    "changes": [
+      {
+        "path": [
+          "policy",
+          "promptHashes",
+          "analyzer"
+        ],
+        "baseline": "b3e2a55e6d25b9ff18228d004f9fe50bcf9e543777d01ce864593a710feaea19",
+        "candidate": "4f7b440c80b95bc01d6cd67947929fdda553f56c00327ed3815c632d987dc579"
+      },
+      {
+        "path": [
+          "policy",
+          "versions",
+          "promptComposition"
+        ],
+        "baseline": "44cfbe8958134e19870202d21a69a53c61fa3bc7a00525661b86f6b31eabea6f",
+        "candidate": "e2a945583772c2a69a540e33b577e6c13ae860f0226c67df74a5454c440e87db"
+      },
+      {
+        "path": [
+          "policy",
+          "versions",
+          "serverPipeline"
+        ],
+        "baseline": "8a47ba725d0fd04f40049b1ddc0918d7002c2f3e2b713e3e99f492b1e48e1b0d",
+        "candidate": "d046cf603977aa5cf4ce4711b277e9fb16add999a713b1066db1b0b1ad740ef3"
+      }
+    ],
+    "additionalOfflineSources": [
+      {
+        "url": "https://www.uspto.gov/terms-use-uspto-websites",
+        "sha256": "a1eda8e508a2770b9bb8edbdadec1522c2070531cfa6dd8ffd9b9fdaeab8b040"
+      },
+      {
+        "url": "https://www.nist.gov/copyrights-disclaimers",
+        "sha256": "66564691e940f3db4a7067929578d3ef8802c5978754bb48af6ac6737a130103"
+      },
+      {
+        "url": "https://www.archives.gov/global-pages/privacy.html",
+        "sha256": "ca086b238198b1d2ec218215ab6b5c675bc232adbf92419bd89bf8e70403f93d"
+      },
+      {
+        "url": "https://www.federalreserve.gov/website-linking-policies.htm",
+        "sha256": "b1fc2cf0e39b534da4cb5f5537b02a408db2a4270e0d3da03c2dea227b972939"
+      },
+      {
+        "url": "https://studio.blender.org/terms-and-conditions/",
+        "sha256": "4ce5363f5beafaecd64b33d3d36f83465d9be13d4e49c63e421327dcc5a93046"
+      },
+      {
+        "url": "https://osmfoundation.org/wiki/Terms_of_Use",
+        "sha256": "64de5cdea9e6ccb7571de332912d6c3689d78087f2a8bba12dc190aceab8154f"
+      },
+      {
+        "url": "https://www.w3.org/policies/privacy/",
+        "sha256": "b989d1d205e56fc602aa78440655cde55259e267054ceb754ee4700667b6be83"
+      },
+      {
+        "url": "https://www.nsf.gov/policies/privacy",
+        "sha256": "59ba5cd859931d014ec31cf79ba03a46d3f59ef3a125a0770fc7bbf5c86b4627"
+      },
+      {
+        "url": "https://creativecommons.org/terms/",
+        "sha256": "5271e36b0d571a1a1a8bb4f6775f3d236e9d046a0a1a2cd26ea0fe118083888d"
+      },
+      {
+        "url": "https://www.house.gov/terms-of-use",
+        "sha256": "3d25fa477c26767483c80c7f13bdd9aaf34dbe38a95e1ffd0b7ccfdcd573cff3"
+      },
+      {
+        "url": "https://www.nasa.gov/privacy/",
+        "sha256": "a229cf05389e844beae2ccddd106d906cd0836ee0137b71d2c0d65d675aa3908"
+      },
+      {
+        "url": "https://www.consumerfinance.gov/privacy/website-privacy-policy/",
+        "sha256": "28768a30016f731025012600a23a2fefb6af6954f34314200a5bb74d077b6527"
+      },
+      {
+        "url": "https://obsidian.md/terms",
+        "sha256": "4b66d51b964b6e885ea9058e3f8372f0ad3d2d6641659074b02e63b63c53e3ae"
+      },
+      {
+        "url": "https://www.ucsf.edu/terms-of-use",
+        "sha256": "c4376a4e4d9505185533a9e078f3d32b49ce4522d800faa38f4d88b9782b8e75"
+      },
+      {
+        "url": "https://signal.org/legal/",
+        "sha256": "102d5799daf885dc767792e4e99ec0227971bfb4e1807d7bd9e084cc288b1bcd"
+      },
+      {
+        "url": "https://www.noaa.gov/protecting-your-privacy",
+        "sha256": "0f56586b346a226d5e4ddb6863b48cf4e1f22a9b47bf29358b69cd0d11b7a82b"
+      },
+      {
+        "url": "https://www.login.gov/policy/rules-of-use/",
+        "sha256": "0dbb01f84fa41f5d22c3d673bad150993c6b1af2665c5a3ad119004b0c806b2f"
+      },
+      {
+        "url": "https://about.readthedocs.com/terms-of-service/",
+        "sha256": "b2925297b77a82a977418906a49849e80f7c7d9c9fa603781d50a1c07094d070"
+      },
+      {
+        "url": "https://store.godotengine.org/terms/",
+        "sha256": "6c5ba0fd2a6118b6567167034db790a1966af41f08a046d8f4e89c09976f74e1"
+      },
+      {
+        "url": "https://www.zotero.org/support/privacy",
+        "sha256": "2e13a6dde4bd58d88d380328da4dcfb192b3bf263e1134d7d92d6f96d40ea6c1"
+      },
+      {
+        "url": "https://www.loc.gov/legal/security-copyright-and-privacy/privacy-policy/",
+        "sha256": "a05048ef0a5d1dbadf3b6322971877fa032fe2f8790a158204a9cb937a245b0a"
+      }
+    ]
+  }],
 ]);
 const OFFLINE_SOURCES = [
   {
