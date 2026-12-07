@@ -1,95 +1,59 @@
 # TOS Guardian
 
-A Chrome browser extension that intercepts "I Agree" buttons and analyzes Terms of Service and Privacy Policy documents with AI — so you know what you're agreeing to before you agree.
+TOS Guardian is a browser extension for Chrome and Microsoft Edge that uses AI to summarize terms of service and privacy policies. When it recognizes an agreement or sign-up action, it can pause it and show what it found before you decide whether to continue.
 
 ## What It Does
 
-Most people click "I Agree" without reading anything. TOS Guardian stops that. When you click an agree button on any website, the extension intercepts it, fetches the actual legal documents, analyzes them with AI, and returns a plain-English summary covering:
+The summary can include a bottom line, a risk rating, and an analysis confidence score. Depending on the documents the extension can read, it can highlight:
 
-- 🔴 Data selling and sharing — who gets your data and why
-- 🔴 Opt-out rights — what you can actually do about it
-- 📋 How to opt out right now — specific steps, links, and setting paths
-- 🟡 Auto-renewal and billing traps
-- 🟢 Data deletion rights — how to get your data removed
-
-## How It Works
-
-TOS Guardian runs a multi-agent pipeline entirely inside the Chrome extension:
-
-Memory → Fetcher → Link Follower → Analyzer → Critic → Evaluator → UI
-
-- **Memory Agent** — reads and writes analysis results through the community Supabase cache via the proxy. Cached analyses are served only after current document text is fetched and compared through the semantic similarity path
-- **Fetcher Agent** — retrieves legal documents with hidden-tab rendering for JavaScript-heavy pages and a server-side proxy fallback for CORS-restricted/Next.js pages
-- **Link Follower Agent** — hunts down opt-out and privacy settings pages buried inside documents, follows them, and appends their content before analysis
-- **Analyzer** — sends combined documents to an AI model with a structured 5-category prompt
-- **Critic / Judge Agent** — a second AI pass that checks each section's claims are actually grounded in the source document, flagging unsupported or vague answers
-- **Evaluator Agent** — scores the analysis quality before it reaches you, and automatically escalates to a stronger model when the score is low, keeping whichever result is better
-- **Site Database** — 25+ hardcoded known sites for instant URL lookup, plus self-learning for new sites
-- **Proxy Server** — a Node.js/Express server on Railway handles server-side document fetching and community cache reads/writes via Supabase
+- What personal information the site collects, shares, or sells
+- Available opt-out choices and any steps or links the extension finds
+- Automatic renewal and billing terms
+- How to request deletion of your data
+- Other important terms, such as binding arbitration or account termination
 
 ## Installation
 
-1. Clone or download this repository
-2. Open Chrome and go to `chrome://extensions`
-3. Enable **Developer mode** (top right toggle)
-4. Click **Load unpacked** and select the project folder
-5. Right-click the TOS Guardian icon → **Options**
-6. Choose your AI provider
-7. Visit any site with an agree button and click it
+1. Clone this repository or download and extract the source ZIP.
+2. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge.
+3. Turn on **Developer mode**, click **Load unpacked**, and select the folder containing `manifest.json`.
+4. Open the extension’s **Options**, choose an AI provider, and click **Save Settings**.
 
-> **Note:** No API key is needed. Cloud analysis runs through the TOS Guardian
-> analysis server, which holds the provider keys and serves narrow, validated,
-> rate-limited operations. Choose Ollama to run the analysis entirely on your
-> own machine instead.
+For a packaged copy, run `npm run build` from the repository root and select the resulting `dist` folder in step 3. Firefox is currently unsupported.
 
-## Supported AI Providers
+## AI Providers
 
-TOS Guardian supports three AI providers. No key is ever entered in the browser.
+| Provider | How the extension reaches it |
+|---|---|
+| Anthropic (Claude, selected by default) | Hosted TOS Guardian proxy |
+| OpenAI (GPT) | Hosted TOS Guardian proxy |
+| Ollama (`llama3`) | Local Ollama server |
 
-| Provider | Default model | Runs on |
-|---|---|---|
-| Anthropic (Claude) | claude-sonnet-4-6 | the TOS Guardian analysis server |
-| OpenAI (GPT) | gpt-4o-mini | the TOS Guardian analysis server |
-| Ollama (Local) | llama3 | your machine |
+Cloud providers use API keys managed by the hosted proxy. To use Ollama, start it on your machine, run `ollama pull llama3`, and select **Ollama (Local)** in the extension. The default Ollama base URL is `http://localhost:11434`.
 
-The default model above is used first. When an analysis scores low on quality, TOS Guardian automatically escalates to the provider's stronger model (Claude Opus 4.8 / GPT-4o) and keeps whichever result is better.
+## How It Works
 
-## Browser Support
+1. The extension looks for legal documents using known site links and links it discovers. It can render pages in a background tab or use the hosted proxy to retrieve them.
+2. It can reuse a shared analysis after checking a cache result against freshly fetched legal text.
+3. For a fresh analysis, the model summarizes the retrieved text. The critic checks how well the source supports the summary, and the evaluator scores the result. Some cloud analyses can be retried with a stronger model.
 
-- ✅ Chrome
-- ✅ Microsoft Edge — confirmed working
-- 🔲 Firefox is not currently supported due to a service worker compatibility issue with Manifest V3
+## Privacy and Security
 
-## Security
-
-TOS Guardian was built with security as a first-class concern. The extension:
-
-- Holds no API keys at all — provider keys live only on the analysis server, and the extension calls narrow, validated, rate-limited operations with no shared secret to extract
-- Validates every outbound document URL before hidden-tab rendering or proxy fetch — blocks non-HTTPS, private/loopback/link-local addresses (including decimal, hex, and IPv6 encodings), and internal or cloud-metadata hostnames to prevent SSRF
-- Sanitizes all fetched document text before it reaches the AI prompt, and scans for prompt-injection patterns
-- Defends against prompt injection via explicit system prompt instructions
-- Escapes all AI- and cache-derived text before rendering, preventing XSS from poisoned documents or cache entries
-- Reconstructs the trust/confidence badge only from the trusted evaluator verdict at render time, so attacker-controlled document text can't spoof a "safe" rating
-- Refuses to present an unretrieved document as a confident analysis — if a page returns navigation chrome instead of the policy text, the result is forced to "Failed" with a clear warning
-- Uses a WeakSet for button hook tracking — inaccessible to page scripts
-- Verifies cached analyses against current document text before serving semantic cache hits
-- Evaluator schema validation — fails closed if analysis output doesn't match expected format
+- Cloud analysis sends retrieved legal text through the hosted proxy to the selected provider. With Ollama selected, the extension can still contact the proxy for document retrieval and shared cache checks. Cache checks can include retrieved legal text.
+- **Send anonymous site reports** is off by default. If enabled, reports can include the site domain, document links with query strings removed, and analysis metadata. This setting controls community reporting. It is separate from document retrieval, model processing, and cache checks.
+- The extension screens document URLs and text before analysis and escapes summary text before displaying it. These checks help reduce risk from untrusted documents.
 
 ## Known Limitations
 
-- Sites that submit forms via Enter key on an input field (not a button) may bypass interception
-- Button interception on dynamically rendered Next.js pages may require a second click in some cases when browser DevTools is open
-- The self-learning site database writes to the community Supabase database — learned community entries expire after 15 days
-- Reddit registration form submits via a cross-origin iframe — Enter key interception is not achievable at the extension layer. Button click interception works correctly on Reddit.
+- Agreement detection depends on how a site implements its buttons and forms. Some actions can proceed without showing the extension.
+- Some legal documents are blocked, missing, or unreadable, including scanned PDFs without selectable text. Summaries reflect the sources the extension was able to retrieve and read.
+- AI summaries can miss or misread important terms. Use the original documents for exact wording and verify any steps before acting on them.
 
 ## Roadmap
 
-- [x] Proxy server backend — server-side document fetching, CORS bypass
-- [x] Community cache — Supabase-backed cross-user analysis sharing
-- [x] Semantic similarity via pgvector for reliable ToS change detection
-- [ ] Opt-out resource generation — forms, email templates, and direct links surfaced per site
+- [ ] Generate opt-out resources such as forms and email templates
 - [ ] CCPA/GDPR deletion request generation and compliance tracking
-- [ ] Chrome Web Store release
+- [ ] Publish to the Chrome Web Store
 
 ## About
 
@@ -105,4 +69,4 @@ Pull requests welcome. Please open an issue first for anything beyond small fixe
 
 ## License
 
-MIT
+TOS Guardian is licensed under the [MIT License](LICENSE). The bundled `tldts` library includes its [own license notice](vendor/tldts.LICENSE).
