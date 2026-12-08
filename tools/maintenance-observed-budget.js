@@ -29,9 +29,21 @@ function maximumCost(call) {
   return cost(call, call.maxInputTokens, call.maxOutputTokens);
 }
 
+function planKeys(value) {
+  return value?.analyzerOutputLimitPolicy === 'continue' ? [...PLAN_KEYS, 'analyzerOutputLimitPolicy'] : PLAN_KEYS;
+}
+
+function dependentIds(id) {
+  if (!/^(anthropic|openai):(baseline|candidate):[a-zA-Z0-9_-]{1,128}:[1-9][0-9]*:analyzer$/.test(id)) {
+    throw new Error('Planned Analyzer required for output-limit settlement');
+  }
+  const prefix = id.slice(0, -'analyzer'.length);
+  return [prefix + 'critic', prefix + 'judge'];
+}
+
 function createObservedBudgetPlan(input) {
   const copy = JSON.parse(canonicalJson(input));
-  if (!exact(copy, PLAN_KEYS) || typeof copy.approvalId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(copy.approvalId)
+  if (!exact(copy, planKeys(copy)) || typeof copy.approvalId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(copy.approvalId)
       || !isHash(copy.planHash) || !nonnegativeInteger(copy.limitMicrodollars) || copy.limitMicrodollars === 0
       || !nonnegativeInteger(copy.overheadMicrodollars) || !Array.isArray(copy.calls) || copy.calls.length === 0) {
     throw new Error('Invalid observed budget plan');
@@ -44,6 +56,14 @@ function createObservedBudgetPlan(input) {
     ids.add(call.id);
     total += maximumCost(call);
   }
+  if (copy.analyzerOutputLimitPolicy) {
+    for (let index = 0; index < copy.calls.length; index += 3) {
+      const expected = dependentIds(copy.calls[index].id);
+      if (!expected.every((id, offset) => copy.calls[index + offset + 1]?.id === id)) {
+        throw new Error('Adjacent planned Critic and Judge dependencies required');
+      }
+    }
+  }
   if (total > MAX_SAFE || total > BigInt(copy.limitMicrodollars)) throw new Error('Full observed reservation exceeds approved limit');
   const plan = seal({ ...copy, totalMicrodollars: Number(total) });
   plan.calls.forEach(Object.freeze);
@@ -53,7 +73,7 @@ function createObservedBudgetPlan(input) {
 
 function checkBudgetPlan(value) {
   const copy = JSON.parse(canonicalJson(value));
-  if (!exact(copy, [...PLAN_KEYS, 'totalMicrodollars', 'hash'])) throw new Error('Sealed observed budget plan required');
+  if (!exact(copy, [...planKeys(copy), 'totalMicrodollars', 'hash'])) throw new Error('Sealed observed budget plan required');
   const { totalMicrodollars, hash, ...input } = copy;
   const plan = createObservedBudgetPlan(input);
   if (hash !== plan.hash || totalMicrodollars !== plan.totalMicrodollars) throw new Error('Observed budget plan seal mismatch');
@@ -63,6 +83,7 @@ function checkBudgetPlan(value) {
 class ObservedBudget {
   #plan;
   #attempts = [];
+  #skippedCalls = [];
   #halted = false;
   #recovery;
   #fd;
@@ -162,10 +183,14 @@ class ObservedBudget {
     }
   }
 
+  get #plannedCursor() {
+    return this.#attempts.length + this.#skippedCalls.length;
+  }
+
   #requireNext(id, requestHash) {
     if (this.#halted) throw new Error('Observed budget halted');
     if (this.#pending()) throw new Error('Unresolved observed attempt');
-    const call = this.#plan.calls[this.#attempts.length];
+    const call = this.#plan.calls[this.#plannedCursor];
     if (!call || call.id !== id || !isHash(requestHash)) throw new Error('Next planned observed call and exact request hash required');
     if (this.#recovery && !this.#attempts.length && this.#recovery.requestHash !== requestHash) throw new Error('Recovered request hash mismatch');
     return call;
@@ -178,9 +203,21 @@ class ObservedBudget {
   }
 
   #validUsage(usage) {
-    const call = this.#plan.calls[this.#attempts.length - 1];
+    const call = this.#plan.calls[this.#plannedCursor - 1];
     return exact(usage, USAGE_KEYS) && nonnegativeInteger(usage.inputTokens) && usage.inputTokens <= call.maxInputTokens
       && nonnegativeInteger(usage.outputTokens) && usage.outputTokens <= call.maxOutputTokens;
+  }
+
+  #checkOutputLimit(event) {
+    this.#requirePending(event.id);
+    const call = this.#plan.calls[this.#plannedCursor - 1];
+    if (this.#plan.analyzerOutputLimitPolicy !== 'continue' || !isHash(event.evidenceHash)
+        || !this.#validUsage(event.usage) || event.usage.inputTokens === 0 || event.usage.outputTokens !== call.maxOutputTokens
+        || call.maxOutputTokens === 0 || !Array.isArray(event.skippedIds)
+        || canonicalJson(event.skippedIds) !== canonicalJson(dependentIds(event.id))
+        || !event.skippedIds.every((id, offset) => this.#plan.calls[this.#plannedCursor + offset]?.id === id)) {
+      throw new Error('Invalid observed Analyzer output-limit settlement');
+    }
   }
 
   #apply(event) {
@@ -190,13 +227,21 @@ class ObservedBudget {
       this.#attempts.push({ id: event.id, requestHash: event.requestHash, reservedMicrodollars, status: 'reserved' });
       return reservedMicrodollars;
     }
-    if (exact(event, ['type', 'id', 'usage']) && event.type === 'settle') {
+    const outputLimit = event?.type === 'settle-analyzer-output-limit'
+      && exact(event, ['type', 'id', 'usage', 'evidenceHash', 'skippedIds']);
+    if (outputLimit || (exact(event, ['type', 'id', 'usage']) && event.type === 'settle')) {
+      if (outputLimit) this.#checkOutputLimit(event);
       const attempt = this.#requirePending(event.id);
       if (!this.#validUsage(event.usage)) throw new Error('Invalid observed usage in journal');
-      const call = this.#plan.calls[this.#attempts.length - 1];
+      const call = this.#plan.calls[this.#plannedCursor - 1];
       attempt.status = 'settled';
       attempt.usage = event.usage;
       attempt.actualMicrodollars = Number(cost(call, event.usage.inputTokens, event.usage.outputTokens));
+      if (outputLimit) {
+        attempt.outcome = 'output-limit';
+        attempt.evidenceHash = event.evidenceHash;
+        this.#skippedCalls.push(...event.skippedIds.map(id => ({ id, analyzerId: event.id, evidenceHash: event.evidenceHash })));
+      }
       return;
     }
     if (exact(event, ['type', 'id']) && event.type === 'fail') {
@@ -261,6 +306,15 @@ class ObservedBudget {
     this.#apply(event);
   }
 
+  settleAnalyzerOutputLimit(id, usage, evidenceHash) {
+    this.#ready();
+    const event = { type: 'settle-analyzer-output-limit', id, usage: JSON.parse(canonicalJson(usage)),
+      evidenceHash, skippedIds: dependentIds(id) };
+    this.#checkOutputLimit(event);
+    this.#append(event);
+    this.#apply(event);
+  }
+
   fail(id) {
     this.#ready();
     this.#requirePending(id);
@@ -277,6 +331,7 @@ class ObservedBudget {
       reservedMicrodollars: this.#plan.totalMicrodollars,
       halted: this.#halted,
       attempts: structuredClone(this.#attempts),
+      ...(this.#plan.analyzerOutputLimitPolicy && { plannedCursor: this.#plannedCursor, skippedCalls: structuredClone(this.#skippedCalls) }),
       ...(this.#recovery && { recovery: structuredClone(this.#recovery) }),
     };
   }
@@ -299,4 +354,4 @@ function openObservedBudget(directory, budgetPlan) {
   return new ObservedBudget(directory, budgetPlan);
 }
 
-module.exports = { createObservedBudgetPlan, openObservedBudget };
+module.exports = { createObservedBudgetPlan, openObservedBudget, observedCallCost: cost };

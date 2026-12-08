@@ -9,7 +9,11 @@ const { localPath, localPaths } = require('./maintenance-local-path');
 const { parseUnambiguousJson } = require('./maintenance-observed-live-transport');
 const { validateArchivedPromptQualityPlan } = require('./maintenance-prompt-quality');
 const { promptQualityLiveJournalDirectory } = require('./maintenance-prompt-quality-live');
-const { prepareArchivedClaimReview } = require('./maintenance-prompt-quality-runner');
+const { openArchivedClaimReview } = require('./maintenance-prompt-quality-runner');
+const { STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT } = require('./maintenance-prompt-quality-provider');
+
+// Earlier manifests must continue to select the original request bytes.
+const citationFormats = new Map([[3, STRICT_CITATION_FORMAT], [4, FIXED_VERDICT_FORMAT]]);
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const parse = bytes => parseUnambiguousJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -45,13 +49,21 @@ function protectOutput(output, inputRoots) {
 }
 
 function validateCases(manifest, plan, report) {
-  assert.deepEqual(Object.keys(manifest).sort(), ['cases', 'planHash', 'reportHash', 'v'], 'Unexpected review manifest fields');
-  assert.ok(manifest.v === 1 && C.isHash(manifest.planHash) && manifest.planHash === plan.hash &&
+  const continued = plan.protocol.analyzerOutputLimitPolicy === 'continue';
+  const citationFormat = citationFormats.get(manifest.v);
+  const fields = ['cases', ...(citationFormat ? ['citationFormat'] : []), ...(continued ? ['coverage'] : []),
+    'planHash', 'reportHash', 'v'];
+  assert.deepEqual(Object.keys(manifest).sort(), fields, 'Unexpected review manifest fields');
+  assert.ok(citationFormat ? manifest.citationFormat === citationFormat : manifest.v === (continued ? 2 : 1),
+    'Unsupported review manifest version or citation format');
+  assert.ok(C.isHash(manifest.planHash) && manifest.planHash === plan.hash &&
     C.isHash(manifest.reportHash) && manifest.reportHash === report.hash && report.hash === C.bodyHash(report) &&
     report.planHash === plan.hash && report.protocolHash === plan.protocol.hash && plan.protocol.mode === 'observed' &&
-    report.origin === 'captured-runtime', 'Manifest does not bind the observed plan and captured report');
-  assert.ok(Array.isArray(manifest.cases) && manifest.cases.length > 0 && manifest.cases.length === plan.runs.length &&
-    manifest.cases.length === report.observations.length, 'A reviewed inventory is required for every planned observation');
+    report.kind === 'maintenance-prompt-quality-run-report' && report.origin === 'captured-runtime', 'Manifest does not bind the observed plan and captured report');
+  assert.equal(report.observations.length, plan.runs.length, 'All planned observations required');
+  if (continued) assert.deepEqual(manifest.coverage, report.observations.map(row => ({
+    observationLogHash: row.log.sha256, status: row.captureStatus,
+  })), 'Manifest must bind scheduled coverage in plan order');
   const observations = new Map();
   for (const [index, observation] of report.observations.entries()) {
     const { log, ...row } = observation;
@@ -60,8 +72,10 @@ function validateCases(manifest, plan, report) {
       row.sourceHash === plan.protocol.corpus.samples.find(sample => sample.id === run.sampleId)?.source.sha256 &&
       row.buildHash === C.digest(plan.protocol.builds[run.arm]) && log.sha256 === C.digest(row),
     'Archived observation differs from its frozen run or log');
-    observations.set(log.sha256, observation);
+    if (!continued || row.captureStatus === 'complete') observations.set(log.sha256, observation);
   }
+  assert.ok(Array.isArray(manifest.cases) && manifest.cases.length === observations.size,
+    'A reviewed inventory is required for every planned observation eligible for grading');
   const seen = new Set();
   const filenames = new Set();
   for (const item of manifest.cases) {
@@ -101,21 +115,29 @@ function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expect
   const attachments = new Map(descriptors.map((ref, i) => [ref.sha256, checkedBytes(attachmentPaths[i], ref.sha256, ref.bytes)]));
   const records = manifest.cases.map(item => observations.get(item.observationLogHash));
   const evidence = path.join(index.outputDirectory, 'evidence');
-  const evidenceRefs = records.flatMap(row => [row.log, row.stages.analyzer.output]);
-  const evidencePaths = localPaths(evidenceRefs.map(ref => {
-    assert.ok(C.isHash(ref.sha256), 'Invalid archive evidence digest');
-    return path.join(evidence, ref.sha256);
-  }));
-  for (const [i, ref] of evidenceRefs.entries()) attachments.set(ref.sha256, checkedBytes(evidencePaths[i], ref.sha256, ref.bytes));
-  const inventoryPaths = localPaths(manifest.cases.map(item => path.join(inventories, item.inventoryFile)));
+  const continued = plan.protocol.analyzerOutputLimitPolicy === 'continue';
+  const evidenceRefs = continued ? report.observations.flatMap(row => [row.log,
+    ...Object.values(row.stages).flatMap(stage => [stage.capture, stage.request, stage.response, stage.output, stage.log]),
+  ]) : records.flatMap(row => [row.log, row.stages.analyzer.output]);
+  const uniqueRefs = new Map();
+  for (const ref of evidenceRefs) {
+    assert.ok(C.isHash(ref.sha256) && (!uniqueRefs.has(ref.sha256) || uniqueRefs.get(ref.sha256).bytes === ref.bytes),
+      'Invalid archive evidence digest or conflicting size');
+    uniqueRefs.set(ref.sha256, ref);
+  }
+  const refs = [...uniqueRefs.values()];
+  const evidencePaths = localPaths(refs.map(ref => path.join(evidence, ref.sha256)));
+  for (const [i, ref] of refs.entries()) attachments.set(ref.sha256, checkedBytes(evidencePaths[i], ref.sha256, ref.bytes));
+  const prepare = openArchivedClaimReview({ plan, approvedPlanHash: manifest.planHash, report,
+    archivedReportHash: manifest.reportHash, attachments, citationFormat: manifest.citationFormat });
+  const inventoryPaths = manifest.cases.length ? localPaths(manifest.cases.map(item => path.join(inventories, item.inventoryFile))) : [];
   const temp = fs.mkdtempSync(path.join(path.dirname(output), '.claim-regrade-'));
   try {
     fs.mkdirSync(path.join(temp, 'requests'));
     const cases = manifest.cases.map((item, i) => {
       const row = records[i];
       const inventoryBytes = checkedBytes(inventoryPaths[i], item.inventorySha256);
-      const review = prepareArchivedClaimReview({ plan, approvedPlanHash: manifest.planHash, report,
-        archivedReportHash: manifest.reportHash, observationLogHash: item.observationLogHash, attachments,
+      const review = prepare({ observationLogHash: item.observationLogHash,
         inventoryBytes, reviewedInventorySha256: item.inventorySha256 });
       const caseId = 'case-' + String(i + 1).padStart(3, '0');
       const requestFile = 'requests/' + caseId + '.json';
@@ -124,8 +146,10 @@ function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expect
         analyzerSha256: review.analyzerSha256, provider: row.provider, arm: row.arm,
         sampleId: row.sampleId, repetition: row.repetition };
     });
-    const result = C.seal({ v: 1, kind: 'archived-claim-review-case-map', planHash: manifest.planHash,
-      reportHash: manifest.reportHash, manifestSha256: expectedManifestSha256, cases });
+    const result = C.seal({ v: manifest.v, kind: 'archived-claim-review-case-map', planHash: manifest.planHash,
+      reportHash: manifest.reportHash, manifestSha256: expectedManifestSha256,
+      ...(manifest.citationFormat && { citationFormat: manifest.citationFormat }),
+      ...(continued && { coverage: manifest.coverage, captureCoverage: report.captureCoverage }), cases });
     fs.writeFileSync(path.join(temp, 'case-map.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     fs.renameSync(temp, output);
     return result;
