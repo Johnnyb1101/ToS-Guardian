@@ -129,6 +129,26 @@ function body(request) { return JSON.parse(request.options.body); }
   assert.strictEqual(criticRequest.clientPolicyHash, policyHash);
   assert.strictEqual(criticRequest.analysisReceipt, 'analysis-receipt');
 
+  const { cacheContext, ...uncachedProvenance } = provenance;
+  assert.deepStrictEqual(criticRequest.cacheContext, cacheContext);
+  assert.strictEqual(criticRequest.providerAnalysis, analyzed.providerAnalysis);
+
+  for (const provider of ['anthropic', 'openai']) {
+    storageData.selectedProvider = provider;
+    reply({ text: verdictText, configHash });
+    const verdict = await context.runCritic(analyzed.summary, analyzed.analysisSource, uncachedProvenance);
+    assert.strictEqual(verdict.dataCollection, 'grounded');
+    assert.strictEqual(verdict._writeReceipt, null);
+    const request = sent();
+    assert(request.url.endsWith('/v2/analyze'));
+    assert.deepStrictEqual(body(request), {
+      operation: 'critic', provider,
+      analysisSummary: analyzed.summary, sourceText: analyzed.analysisSource,
+      clientPolicyHash: policyHash, configHash, releaseToken
+    });
+  }
+  storageData.selectedProvider = 'anthropic';
+
   reply({ text: 'Escalated output', configHash: otherHash, releaseToken });
   const mismatchedEscalation = await context.analyzeWithModel('Legal text',
     'https://example.com/privacy', true, session);

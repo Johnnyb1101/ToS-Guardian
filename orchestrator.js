@@ -328,6 +328,19 @@ const buildCacheContext = (providerTag, analysisSource) => ({
   privacyText: verificationSliceOf(analysisSource)
 });
 
+function criticProvenanceFor(analysis) {
+  if (!analysis?.providerTag) return null;
+  const pin = { configHash: analysis.configHash, releaseToken: analysis.releaseToken };
+  // A page without a shared-cache key still needs its signed Critic check.
+  if (!domain) return pin;
+  return {
+    ...pin,
+    analysisReceipt: analysis.analysisReceipt,
+    providerAnalysis: analysis.providerAnalysis,
+    cacheContext: buildCacheContext(analysis.providerTag, analysis.analysisSource || enrichedText)
+  };
+}
+
 // Documents the fetcher couldn't read because they were scanned/image-based PDFs.
 // Surfaced honestly in the overlay so the user knows an important doc was skipped.
 const unreadableDocs = [
@@ -366,20 +379,13 @@ const unreadableDocs = [
   let criticVerdict = null;
   let criticFailed = false;
   let cacheWriteReceipt = null;
-  let activeCacheContext = result?.providerTag
-    ? buildCacheContext(result.providerTag, result.analysisSource || enrichedText)
-    : null;
+  const criticProvenance = criticProvenanceFor(result);
+  let activeCacheContext = criticProvenance?.cacheContext;
   if (result) {
     const criticResult = await runCritic(
       result.summary,
       result.analysisSource || enrichedText,
-      activeCacheContext ? {
-        analysisReceipt: result.analysisReceipt,
-        providerAnalysis: result.providerAnalysis,
-        cacheContext: activeCacheContext,
-        configHash: result.configHash,
-        releaseToken: result.releaseToken
-      } : null
+      criticProvenance
     );
     if (criticResult && criticResult.failed) {
       // The critic was attempted but couldn't return a verdict — the quality gate did
@@ -473,19 +479,11 @@ const unreadableDocs = [
           escalatedResult.summary = stripInjectionWarning(normalizeAnalysisHeaders(escalatedResult.summary));
         }
         // Re-run Critic on escalated result
-        const escalatedCacheContext = escalatedResult.providerTag
-          ? buildCacheContext(escalatedResult.providerTag, escalatedResult.analysisSource || enrichedText)
-          : null;
+        const escalatedProvenance = criticProvenanceFor(escalatedResult);
         const escalatedCriticResult = await runCritic(
           escalatedResult.summary,
           escalatedResult.analysisSource || enrichedText,
-          escalatedCacheContext ? {
-            analysisReceipt: escalatedResult.analysisReceipt,
-            providerAnalysis: escalatedResult.providerAnalysis,
-            cacheContext: escalatedCacheContext,
-            configHash: escalatedResult.configHash,
-            releaseToken: escalatedResult.releaseToken
-          } : null
+          escalatedProvenance
         );
         const escalatedCriticFailed = !!(escalatedCriticResult && escalatedCriticResult.failed);
         const escalatedCritic = escalatedCriticFailed ? null : escalatedCriticResult;
@@ -511,7 +509,7 @@ const unreadableDocs = [
           evaluation = escalatedEvaluation;
           criticVerdict = escalatedCritic;
           cacheWriteReceipt = escalatedCriticResult?._writeReceipt || null;
-          activeCacheContext = escalatedCacheContext;
+          activeCacheContext = escalatedProvenance?.cacheContext;
           escalatedAccepted = true;
           escalationReason = 'higher-score';
           console.log(`[Orchestrator] Opus result accepted — higher quality score`);
@@ -520,7 +518,7 @@ const unreadableDocs = [
           evaluation = escalatedEvaluation;
           criticVerdict = escalatedCritic;
           cacheWriteReceipt = escalatedCriticResult?._writeReceipt || null;
-          activeCacheContext = escalatedCacheContext;
+          activeCacheContext = escalatedProvenance?.cacheContext;
           escalatedAccepted = true;
           escalationReason = 'conservative-grounding';
           console.log(`[Orchestrator] Opus downgraded core grounding — adopting the more conservative result`);
