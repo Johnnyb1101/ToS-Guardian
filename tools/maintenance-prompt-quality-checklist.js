@@ -235,25 +235,30 @@ function readClaimInventory(text, summarySha256, analyzerPassages) {
   return inventory;
 }
 
+function gradeReviewedClaims(rows, sample, review, analyzer, describe) {
+  const source = new Map(review.sourcePassages.map(({ id, text }) => [id, text]));
+  const inventory = new Map(review.claims.map(claim => [claim.id, claim]));
+  const grades = new Map();
+  for (const row of rows) {
+    checkFindings(exact(row, ['id', 'verdict', 'sourcePassage']) && inventory.has(row.id) && !grades.has(row.id) &&
+      ['supported', 'silence', 'inaccurate', 'fabricated'].includes(row.verdict), 'Invalid or repeated reviewed claim ID or verdict');
+    const sourceQuote = resolvePassage(source, row.sourcePassage, true);
+    checkClaimSource(row.verdict, sourceQuote, sample.text);
+    const claim = inventory.get(row.id);
+    grades.set(row.id, { id: row.id, ...describe(claim),
+      analyzerEvidence: claim.analyzerPassages.map(id => ({ ...analyzer.get(id) })), verdict: row.verdict, sourceQuote });
+  }
+  return grades;
+}
+
 function gradeClaimIdFindings(text, sample, review) {
   const findings = parseFindings(text);
   checkFindings(exact(findings, ['v', 'claims', 'checkpoints']) && findings.v === 3 &&
     Array.isArray(findings.claims) && findings.claims.length === review.claims.length &&
     Array.isArray(findings.checkpoints) && findings.checkpoints.length === sample.checkpoints.size,
   'Incomplete claim-ID findings');
-  const source = new Map(review.sourcePassages.map(({ id, text }) => [id, text]));
   const analyzer = new Map(review.analyzerPassages.map(passage => [passage.id, passage]));
-  const inventory = new Map(review.claims.map(claim => [claim.id, claim]));
-  const grades = new Map();
-  for (const row of findings.claims) {
-    checkFindings(exact(row, ['id', 'verdict', 'sourcePassage']) && inventory.has(row.id) && !grades.has(row.id) &&
-      ['supported', 'silence', 'inaccurate', 'fabricated'].includes(row.verdict), 'Invalid or repeated reviewed claim ID or verdict');
-    const sourceQuote = resolvePassage(source, row.sourcePassage, true);
-    checkClaimSource(row.verdict, sourceQuote, sample.text);
-    const claim = inventory.get(row.id);
-    grades.set(row.id, { id: row.id, proposition: claim.proposition,
-      analyzerEvidence: claim.analyzerPassages.map(id => ({ ...analyzer.get(id) })), verdict: row.verdict, sourceQuote });
-  }
+  const grades = gradeReviewedClaims(findings.claims, sample, review, analyzer, claim => ({ proposition: claim.proposition }));
 
   const coverage = new Map();
   for (const row of findings.checkpoints) {
@@ -269,5 +274,144 @@ function gradeClaimIdFindings(text, sample, review) {
   }, sample);
 }
 
+function uniqueReferences(ids, passages) {
+  return Array.isArray(ids) && new Set(ids).size === ids.length && ids.every(id => passages.has(id));
+}
+
+function archivedPassageLocations(summary, passages) {
+  const locations = new Map();
+  let cursor = 0;
+  for (const [index, entry] of passages.entries()) {
+    const start = summary.indexOf(entry.text, cursor);
+    checkFindings(start >= cursor && !summary.slice(cursor, start).trim(), 'Analyzer passage differs from the archived summary');
+    cursor = start + entry.text.length;
+    locations.set(entry.id, { index, start, end: cursor });
+  }
+  checkFindings(!summary.slice(cursor).trim(), 'Incomplete archived Analyzer passages');
+  return locations;
+}
+
+function anchoredClause(clause, evidence, summary, locations) {
+  if (evidence.some(entry => passage(entry.text, clause))) return true;
+  if (!locations || !nonempty(clause)) return false;
+  // Blank lines and whitespace-only segments are omitted from numbered passages.
+  // Join only passages whose ranges actually touch in the archived summary.
+  let first, previous, heading;
+  for (const entry of evidence) {
+    const location = locations.get(entry.id);
+    if (!previous || location.index !== previous.index + 1 || location.start !== previous.end || entry.heading !== heading) {
+      if (previous && summary.slice(first.start, previous.end).includes(clause)) return true;
+      first = location;
+    }
+    previous = location;
+    heading = entry.heading;
+  }
+  return summary.slice(first.start, previous.end).includes(clause);
+}
+
+function readScopedClaimInventory(text, summarySha256, analyzerPassages, summary) {
+  const inventory = parseFindings(text);
+  checkFindings(exact(inventory, ['v', 'summarySha256', 'analyzerPassagesSha256', 'claims']) &&
+    inventory.v === 2 && inventory.summarySha256 === summarySha256 &&
+    inventory.analyzerPassagesSha256 === digest(analyzerPassages) &&
+    Array.isArray(inventory.claims) && inventory.claims.length > 0, 'Invalid scoped claim inventory binding or shape');
+  const analyzer = new Map(analyzerPassages.map(entry => [entry.id, entry]));
+  const locations = summary === undefined ? undefined : archivedPassageLocations(summary, analyzerPassages);
+  const claims = [];
+  const reviewRows = [];
+  const retainedAssertions = new Set();
+  for (const [index, row] of inventory.claims.entries()) {
+    checkFindings(exact(row, ['id', 'proposition', 'analyzerPassages', 'governingClause', 'focus', 'scope', 'disposition', 'reason']) &&
+      row.id === 'c' + (index + 1) && nonempty(row.proposition) && nonempty(row.reason) &&
+      ['retained', 'excluded'].includes(row.disposition) &&
+      ['categorical', 'document-silence', 'modal', 'conditional'].includes(row.scope) &&
+      uniqueReferences(row.analyzerPassages, analyzer) && row.analyzerPassages.length > 0,
+    'Invalid scoped claim ID, review decision or anchors');
+    const evidence = row.analyzerPassages.map(id => analyzer.get(id));
+    checkFindings(anchoredClause(row.governingClause, evidence, summary, locations) &&
+      passage(row.governingClause, row.focus), 'Invalid governing clause or focus');
+    reviewRows.push({ ...row, evidence });
+    if (row.disposition === 'retained') {
+      const key = JSON.stringify([evidence.map(entry => entry.heading), row.scope,
+        normalizeClaimText(row.governingClause), normalizeClaimText(row.focus)]);
+      checkFindings(!retainedAssertions.has(key), 'Repeated retained assertion');
+      retainedAssertions.add(key);
+      const { id, analyzerPassages, governingClause, focus, scope } = row;
+      claims.push({ id, analyzerPassages, governingClause, focus, scope });
+    }
+  }
+  checkFindings(claims.length > 0, 'No retained scoped claims');
+  return { claims, reviewRows };
+}
+
+function readCheckpointElements(text, sample) {
+  const supplement = parseFindings(text);
+  checkFindings(exact(supplement, ['v', 'sampleId', 'sourceSha256', 'checklistSha256', 'checkpoints']) &&
+    supplement.v === 1 && supplement.sampleId === sample.id && supplement.sourceSha256 === sample.source.sha256 &&
+    supplement.checklistSha256 === sample.checklist.sha256 && Array.isArray(supplement.checkpoints) &&
+    supplement.checkpoints.length === sample.checkpoints.size, 'Invalid checkpoint supplement binding or shape');
+  const source = new Map(numberedPassages(sample.text, 's', false).map(entry => [entry.id, entry.text]));
+  const checkpoints = new Map();
+  for (const row of supplement.checkpoints) {
+    checkFindings(exact(row, ['id', 'elements']) && sample.checkpoints.has(row.id) && !checkpoints.has(row.id) &&
+      Array.isArray(row.elements) && row.elements.length > 0, 'Invalid reviewed checkpoint ID or elements');
+    const seen = new Set();
+    const parent = sample.checkpoints.get(row.id);
+    for (const element of row.elements) {
+      const contextual = exact(element, ['id', 'condition', 'sourceQuote', 'sourcePassage']);
+      checkFindings((contextual || exact(element, ['id', 'condition', 'sourceQuote'])) &&
+        typeof element.id === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(element.id) && !seen.has(element.id) &&
+        nonempty(element.condition), 'Invalid reviewed checkpoint element');
+      const anchor = contextual ? resolvePassage(source, element.sourcePassage, false) : parent.sourceQuote;
+      checkFindings(passage(anchor, element.sourceQuote), 'Invalid checkpoint element source anchor');
+      seen.add(element.id);
+    }
+    checkpoints.set(row.id, row);
+  }
+  return [...sample.checkpoints.keys()].map(id => checkpoints.get(id));
+}
+
+function gradeCheckpointElements(rows, definitions, analyzer) {
+  checkFindings(Array.isArray(rows) && rows.length === definitions.length, 'Incomplete element findings');
+  const required = new Map(definitions.map(element => [element.id, element]));
+  const results = new Map();
+  for (const row of rows) {
+    checkFindings(exact(row, ['id', 'status', 'analyzerPassages']) && required.has(row.id) && !results.has(row.id) &&
+      ['supported', 'missing', 'contradicted'].includes(row.status) && uniqueReferences(row.analyzerPassages, analyzer) &&
+      (row.analyzerPassages.length === 0) === (row.status === 'missing'), 'Invalid checkpoint element verdict or evidence');
+    results.set(row.id, { ...required.get(row.id), status: row.status,
+      analyzerEvidence: row.analyzerPassages.map(id => ({ ...analyzer.get(id) })) });
+  }
+  return definitions.map(element => results.get(element.id));
+}
+
+function gradeElementFindings(text, sample, review) {
+  const findings = parseFindings(text);
+  checkFindings(exact(findings, ['v', 'claims', 'checkpoints']) && findings.v === 4 &&
+    Array.isArray(findings.claims) && findings.claims.length === review.claims.length &&
+    Array.isArray(findings.checkpoints) && findings.checkpoints.length === sample.checkpoints.size,
+  'Incomplete scoped claim or checklist findings');
+  const analyzer = new Map(review.analyzerPassages.map(entry => [entry.id, entry]));
+  const grades = gradeReviewedClaims(findings.claims, sample, review, analyzer,
+    ({ governingClause, focus, scope }) => ({ governingClause, focus, scope }));
+  const required = new Map(review.checkpointElements.map(row => [row.id, row.elements]));
+  const checkpoints = new Map();
+  for (const row of findings.checkpoints) {
+    checkFindings(exact(row, ['id', 'elements']) && required.has(row.id) && !checkpoints.has(row.id),
+      'Invalid or repeated element checkpoint ID');
+    const elements = gradeCheckpointElements(row.elements, required.get(row.id), analyzer);
+    const statuses = new Set(elements.map(element => element.status));
+    let coverage = 'missing';
+    if (statuses.has('contradicted')) coverage = 'conflict';
+    else if (statuses.has('supported')) coverage = statuses.has('missing') ? 'partial' : 'full';
+    const parent = sample.checkpoints.get(row.id);
+    checkpoints.set(row.id, { id: row.id, condition: parent.condition, sourceQuote: parent.sourceQuote,
+      elements, coverage, covered: coverage === 'full' });
+  }
+  return scoreFindings({ v: 4, claims: review.claims.map(claim => grades.get(claim.id)),
+    checkpoints: [...sample.checkpoints.keys()].map(id => checkpoints.get(id)) }, sample);
+}
+
 module.exports = { readChecklist, gradeFindings, makeGradingPassages, gradeNumberedFindings,
-  readClaimInventory, gradeClaimIdFindings, GradingEvidenceError };
+  readClaimInventory, gradeClaimIdFindings, readScopedClaimInventory, readCheckpointElements,
+  gradeElementFindings, GradingEvidenceError };
