@@ -800,6 +800,56 @@ test('continued archive verifies all scheduled evidence and prepares only comple
     assert.equal(enabled, true);
     assert.deepEqual(Object.keys(schema.properties.claims.items.properties), ['id', 'verdict', 'sourcePassage']);
   }
+  await t.test('scoped batch binds shared elements and publishes reviewed evidence separately from the grader input', () => {
+    const sample = plan.protocol.corpus.samples[0];
+    const elements = { v: 1, sampleId: sample.id, sourceSha256: sample.source.sha256,
+      checklistSha256: sample.checklist.sha256, checkpoints: [{ id: 'email', elements: [
+        { id: 'collects', condition: 'Identify email collection.', sourceQuote: 'collects an email address' },
+      ] }] };
+    const elementText = JSON.stringify(elements);
+    const ref = { sampleId: sample.id, file: 'email-elements.json', sha256: C.hashText(elementText) };
+    fs.writeFileSync(path.join(inventories, ref.file), elementText);
+    const prior = JSON.parse(inventoryBytes);
+    const scoped = { ...prior, v: 2, claims: prior.claims.map(claim => ({ ...claim, governingClause: 'They collect email.',
+      focus: 'collect email', scope: 'categorical', disposition: 'retained', reason: 'Matches the sentence.' })) };
+    const text = JSON.stringify(scoped);
+    const reviewedCases = cases.map((row, i) => {
+      const inventoryFile = 'scoped-' + i + '.json';
+      fs.writeFileSync(path.join(inventories, inventoryFile), text);
+      return { ...row, inventoryFile, inventorySha256: C.hashText(text) };
+    });
+    const next = { ...manifest, v: 5, citationFormat: 'reviewed-claim-elements', checkpointReviews: [ref], cases: reviewedCases };
+    const destination = path.join(input.root, 'scoped-batch');
+    for (const bad of [
+      { ...next, checkpointReviews: [] },
+      { ...next, checkpointReviews: [{ ...ref, file: '../email-elements.json' }] },
+      { ...next, checkpointReviews: [{ ...ref, sampleId: 'different' }] },
+      { ...next, checkpointReviews: [{ ...ref, sha256: '0'.repeat(64) }] },
+      { ...next, checkpointReviews: [{ ...ref, file: reviewedCases[0].inventoryFile }] },
+      { ...next, cases },
+    ]) {
+      assert.throws(() => batch(bad, destination));
+      assert.equal(fs.existsSync(destination), false);
+    }
+    const scopedBatch = batch(next, destination);
+    assert.equal(scopedBatch.manifestSha256, C.hashText(JSON.stringify(next)));
+    assert.deepEqual(scopedBatch.coverage, result.coverage);
+    for (const row of scopedBatch.cases) {
+      assert.equal(row.checkpointReviewSha256, ref.sha256);
+      const notes = fs.readFileSync(path.join(destination, row.reviewFile), 'utf8');
+      assert.equal(C.hashText(notes), row.reviewSha256);
+      const [reviewed] = JSON.parse(notes);
+      assert.equal(reviewed.reason, 'Matches the sentence.');
+      assert.ok(reviewed.evidence[0].text.includes(scoped.claims[0].governingClause));
+      const request = JSON.parse(fs.readFileSync(path.join(destination, row.requestFile)));
+      const graderInput = JSON.parse(request.messages[1].content);
+      assert.equal(request.response_format.json_schema.schema.properties.v.const, 4);
+      assert.equal(graderInput.claims[0].governingClause, 'They collect email.');
+      assert.equal(Object.hasOwn(graderInput.claims[0], 'proposition'), false);
+      assert.equal(Object.hasOwn(graderInput.claims[0], 'reason'), false);
+      assert.equal(graderInput.checkpointElements[0].elements[0].id, 'collects');
+    }
+  });
   input.attachments.delete(partial.stages.analyzer.response.sha256);
   assert.throws(() => prepare(report, eligible[0]), /evidence missing/);
 });
@@ -1480,6 +1530,36 @@ function archivedClaimReviewFixture(t) {
   }
   return { plan, attachments, analyzerOutput, report, inventory, findings, prepare, response, compound, optOut, deletion };
 }
+
+test('element-mode replay isolates captured evidence from notes and rejects single-citation grades', t => {
+  const f = archivedClaimReviewFixture(t);
+  const sample = f.plan.protocol.corpus.samples[0];
+  const elements = Buffer.from(JSON.stringify({ v: 1, sampleId: sample.id, sourceSha256: sample.source.sha256,
+    checklistSha256: sample.checklist.sha256, checkpoints: [{ id: 'email',
+      elements: [{ id: 'address', condition: 'Email collection', sourceQuote: 'an email address' }] }] }));
+  const focus = ['collect email', 'never sell it', 'Not covered', 'Not covered'];
+  const originals = [f.compound, f.compound, f.optOut, f.deletion];
+  const inventory = { ...f.inventory, v: 2, claims: f.inventory.claims.map((row, i) => ({ ...row,
+    governingClause: originals[i].text.trim(), focus: focus[i], scope: i < 2 ? 'categorical' : 'document-silence',
+    disposition: 'retained', reason: 'Reviewed with section context.' })) };
+  const checkpointReviews = new Map([[sample.id, { bytes: elements, sha256: C.hashText(elements.toString()) }]]);
+  const prepared = f.prepare(inventory, { citationFormat: 'reviewed-claim-elements', checkpointReviews });
+  const findings = { ...f.findings, v: 4, checkpoints: [{ id: 'email',
+    elements: [{ id: 'address', status: 'supported', analyzerPassages: [f.compound.id] }] }] };
+  const capture = f.response(prepared, findings);
+  prepared.reviewRows[0].evidence[0].text = 'Changed in the operator view';
+  prepared.reviewRows[0].analyzerPassages.length = 0;
+  const initial = prepared.gradeCapturedResponse(capture).independentGrade;
+  assert.equal(initial.completeness, 1);
+  assert.equal(initial.findings.claims[0].analyzerEvidence[0].text, f.compound.text);
+  initial.findings.checkpoints[0].elements[0].analyzerEvidence[0].text = 'Changed in the report';
+  assert.equal(prepared.gradeCapturedResponse(capture).independentGrade.findings.checkpoints[0].elements[0]
+    .analyzerEvidence[0].text, f.compound.text);
+  const malformed = prepared.gradeCapturedResponse(f.response(prepared, f.findings));
+  assert.equal(malformed.independentGrade, null);
+  assert.deepEqual(malformed.usage, { inputTokens: 10, outputTokens: 20 });
+  assert.throws(() => prepared.gradeCapturedResponse(f.response(f.prepare(), f.findings)), /does not match/);
+});
 
 test('archived claim-ID review keeps distinct verdicts for the same span and for repeated section text', t => {
   const f = archivedClaimReviewFixture(t);

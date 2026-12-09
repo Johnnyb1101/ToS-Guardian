@@ -1,0 +1,34 @@
+{
+  "offlineComparisonHash": "b88b3caea08f40b03b8b613e43d697870856c92c32fcc3207cee0ffa0c7b381c",
+  "classifierHash": "23a720107cdd5601bc35dca4f41e84915736c3a9e398b264dc650f73c68d1e21",
+  "candidate": {
+    "commit": "a0f95219614b600eb84866706ddf0419afb3527b",
+    "artifact": {
+      "bytes": 267038720,
+      "manifestDigest": "sha256:c262113e8ff80ebe8bb7e0974d894b64a46b97b9eaf22899ad391bfd83b6a7fc",
+      "sha256": "369700f1019516e435b19d8e9cfd4bf379c79fd6f6b5824035db98d06b77da80"
+    },
+    "configHash": "efee862ee59c479dac124fab94b98739b5cba14dc3a776e2afc74048b489eb16",
+    "analyzer": "c6410a3481c884adabcea843f88a2ba1bafcbf1393f65cf89c56e20f1f169658",
+    "promptComposition": "60765f37a3009a520470a1553eacd61c4aa4791b24bfd9f2e14220d3ad57239e",
+    "serverPipeline": "f13f97985f17d963519f450027e1ef75756f1b756fd6d753154f1582935fb875"
+  },
+  "additionalOfflineSources": [
+    {
+      "url": "https://asia-archive.si.edu/terms-of-use/",
+      "sha256": "cfcbe6e97c4888a3c37716bf4bbf4c348b17b71750b680a1310b9f959776e5f5"
+    },
+    {
+      "url": "https://www.epa.gov/privacy/privacy-and-security-notice",
+      "sha256": "c7f1bb2ba27ccc2bf94be9edb5be7702abce4a381bc1aef570d7f9d2938a15d0"
+    },
+    {
+      "url": "https://linear.app/privacy",
+      "sha256": "294f40baba99e30f06db4185fbfadb19ff05823493f794336602f6783be9343a"
+    },
+    {
+      "url": "https://www.hetzner.com/legal/terms-and-conditions/",
+      "sha256": "3a47a7d72680862432fe16f5bfd6831f54dc56381da596fba179ac127079eea9"
+    }
+  ]
+}
