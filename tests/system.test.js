@@ -294,6 +294,54 @@ async function runTest(fn) {
       !JSON.stringify(result).includes('analysis-token') && !JSON.stringify(result).includes('retrieval-token'));
   });
 
+  for (const escalatedGrounding of ['grounded', 'unsupported']) {
+    await runTest(async () => {
+      const configHash = 'a'.repeat(64);
+      const firstReleaseToken = 'first-analysis-token';
+      const escalatedReleaseToken = 'escalated-analysis-token';
+      const firstSource = DEFAULT_FETCHED_TEXT + '\nFirst Analyzer source.';
+      const escalatedSource = DEFAULT_FETCHED_TEXT + '\nEscalated Analyzer source.';
+      spies.beginReleaseSession.impl = async () => ({ configHash, releaseToken: 'retrieval-token' });
+      spies.lookupSite.impl = async () => null;
+      spies.fetcherAgent.impl = async () => ({
+        text: DEFAULT_FETCHED_TEXT,
+        sourceUrl: 'https://www.gov.uk/help/privacy-notice',
+        privacyUrl: 'https://www.gov.uk/help/privacy-notice',
+        privacyHtml: '',
+        documentLinks: []
+      });
+      spies.analyzeWithModel.impl = async (_text, _source, escalate) => ({
+        summary: strongSummary(escalate ? 'Escalated localhost' : 'First localhost'),
+        providerTag: 'anthropic',
+        analysisSource: escalate ? escalatedSource : firstSource,
+        analysisReceipt: escalate ? 'escalated-receipt' : 'first-receipt',
+        releaseToken: escalate ? escalatedReleaseToken : firstReleaseToken,
+        configHash
+      });
+      spies.runCritic.impl = async summary => summary.includes('Escalated localhost')
+        ? { dataSelling: escalatedGrounding, optOutRights: escalatedGrounding, dataDeletion: escalatedGrounding }
+        : { dataSelling: 'unsupported', optOutRights: 'unsupported', dataDeletion: 'grounded' };
+
+      const result = await context.runOrchestrator('http://127.0.0.1:52362/govuk-policy', 'page text', '<html></html>');
+      const [firstCritic, escalatedCritic] = spies.runCritic.calls;
+      mustTrue('runCritic', `localhost passes exact sources to both Critics (${escalatedGrounding})`, true,
+        spies.runCritic.calls.length === 2 && firstCritic?.[1] === firstSource && escalatedCritic?.[1] === escalatedSource);
+      mustDeep('runCritic', `localhost uses both Analyzer release tokens (${escalatedGrounding})`,
+        [firstReleaseToken, escalatedReleaseToken], spies.runCritic.calls.map(args => args[2]?.releaseToken));
+      mustTrue('runCritic', `localhost sends the Analyzer config hash to both Critics (${escalatedGrounding})`, true,
+        firstCritic?.[2]?.configHash === configHash && escalatedCritic?.[2]?.configHash === configHash);
+      mustTrue('runCritic', `localhost omits shared-cache context for both Critics (${escalatedGrounding})`, true,
+        !!(firstCritic && escalatedCritic && !firstCritic[2]?.cacheContext && !escalatedCritic[2]?.cacheContext));
+      mustEqual('readFromSupabase', `localhost skips shared-cache read (${escalatedGrounding})`,
+        0, spies.readFromSupabase.calls.length);
+      mustEqual('saveAnalysis', `localhost skips shared-cache write (${escalatedGrounding})`,
+        0, spies.saveAnalysis.calls.length);
+      const confidence = escalatedGrounding === 'grounded' ? 'Strong' : 'Failed';
+      mustTrue('runOrchestrator', `localhost applies the escalated Critic verdict (${escalatedGrounding})`, true,
+        result.summary.includes('Escalated localhost') && result.summary.includes(`Analysis confidence: ${confidence}`));
+    });
+  }
+
   // Fetch must happen before semantic cache lookup so cached summaries are verified against current fetched text.
   await runTest(async () => {
     spies.readFromSupabase.impl = async () => ({ summary: 'cached', optOutLinks: ['https://chase.com/privacy'] });
