@@ -7,6 +7,7 @@ const C = require('./final-corpus-lib');
 const {
   readChecklist, gradeFindings, gradeNumberedFindings, makeGradingPassages,
   readClaimInventory, gradeClaimIdFindings, GradingEvidenceError,
+  readScopedClaimInventory, readCheckpointElements, gradeElementFindings,
 } = require('./maintenance-prompt-quality-checklist');
 const { localPaths } = require('./maintenance-local-path');
 const { sameLocalDirectory } = require('./maintenance-dependency-smoke-approval');
@@ -18,7 +19,7 @@ const {
 } = require('./maintenance-prompt-quality');
 const {
   independentRequest, validateQualityRequest, readQualityResponse, readIndependentGrade, checkAnalyzerHeadings,
-  addAnalyzerHeadingContext, MAX_RESPONSE_BYTES, STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT,
+  addAnalyzerHeadingContext, MAX_RESPONSE_BYTES, STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT, EVIDENCE_ELEMENT_FORMAT,
 } = require('./maintenance-prompt-quality-provider');
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -450,8 +451,8 @@ function verifyDeferredCapture(report, plan, attachments) {
 
 // Archived claim review prepares request bytes and scores an already captured
 // receipt. It does not open credentials, a transport, or an evaluation journal.
-function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, attachments, citationFormat }) {
-  requireThat([undefined, STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT].includes(citationFormat),
+function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedReportHash, attachments, citationFormat, checkpointReviews }) {
+  requireThat([undefined, STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT, EVIDENCE_ELEMENT_FORMAT].includes(citationFormat),
     'Unsupported archived claim citation format');
   const bound = validateArchivedPromptQualityPlan(plan, approvedPlanHash);
   const { protocol } = bound;
@@ -463,6 +464,20 @@ function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedRepor
     report.origin === 'captured-runtime' && report.planHash === bound.hash && report.protocolHash === protocol.hash &&
     Array.isArray(report.observations), 'Verified captured evaluation report required');
   if (protocol.independentJudge.findingsFormat === 'claim-ids') verifyDeferredCapture(report, bound, attachments);
+  const elementReviews = new Map();
+  if (citationFormat === EVIDENCE_ELEMENT_FORMAT) {
+    requireThat(checkpointReviews instanceof Map && checkpointReviews.size === protocol.corpus.samples.length,
+      'Reviewed checkpoint elements required for every frozen sample');
+    for (const record of protocol.corpus.samples) {
+      const ref = checkpointReviews.get(record.id);
+      requireThat(ref && C.isHash(ref.sha256) && Buffer.isBuffer(ref.bytes) && sha(ref.bytes) === ref.sha256,
+        'Checkpoint element review digest mismatch');
+      const sample = readSource(protocol, record, attachments);
+      elementReviews.set(record.id, { sha256: ref.sha256, checkpoints: readCheckpointElements(utf8(ref.bytes), sample) });
+    }
+  } else {
+    requireThat(checkpointReviews === undefined, 'Checkpoint elements require the reviewed-claim-elements format');
+  }
   const observations = new Map();
   for (const row of report.observations) {
     const key = row.log?.sha256;
@@ -470,7 +485,7 @@ function openArchivedClaimReview({ plan, approvedPlanHash, report, archivedRepor
   }
   return ({ observationLogHash, inventoryBytes, reviewedInventorySha256 }) => prepareVerifiedClaimReview({
     bound, archivedReportHash, observation: observations.get(observationLogHash), observationLogHash,
-    attachments, inventoryBytes, reviewedInventorySha256, citationFormat,
+    attachments, inventoryBytes, reviewedInventorySha256, citationFormat, elementReviews,
   });
 }
 
@@ -479,7 +494,7 @@ function prepareArchivedClaimReview(options) {
 }
 
 function prepareVerifiedClaimReview({ bound, archivedReportHash, observation, observationLogHash,
-  attachments, inventoryBytes, reviewedInventorySha256, citationFormat }) {
+  attachments, inventoryBytes, reviewedInventorySha256, citationFormat, elementReviews }) {
   const { protocol } = bound;
   requireThat(C.isHash(observationLogHash) && observation?.origin === 'captured-runtime',
     'Unique captured Analyzer observation required');
@@ -496,8 +511,13 @@ function prepareVerifiedClaimReview({ bound, archivedReportHash, observation, ob
     sha(inventoryBytes) === reviewedInventorySha256, 'Reviewed claim inventory SHA-256 required');
   const passages = makeGradingPassages(sample.text, summary);
   const analyzerPassages = addAnalyzerHeadingContext(passages.analyzerPassages);
-  const inventory = readClaimInventory(utf8(inventoryBytes), analyzerOutput.sha256, analyzerPassages);
-  const review = { sourcePassages: passages.sourcePassages, analyzerPassages, claims: inventory.claims };
+  const elements = elementReviews.get(sampleRecord.id);
+  const inventoryText = utf8(inventoryBytes);
+  const inventory = elements
+    ? readScopedClaimInventory(inventoryText, analyzerOutput.sha256, analyzerPassages, summary)
+    : readClaimInventory(inventoryText, analyzerOutput.sha256, analyzerPassages);
+  const review = { sourcePassages: passages.sourcePassages, analyzerPassages, claims: inventory.claims,
+    ...(elements && { checkpointElements: elements.checkpoints }) };
   const call = { ...callScope(null, 'independent', null, protocol, bound.pricing), findingsFormat: 'claim-ids', review,
     ...(citationFormat && { citationFormat, checkpointIds: [...sample.checkpoints.keys()] }) };
   const rubric = inputText(attachments, protocol.rubric, 'rubric');
@@ -508,6 +528,7 @@ function prepareVerifiedClaimReview({ bound, archivedReportHash, observation, ob
   const binding = {
     planHash: bound.hash, archivedReportHash, observationLogHash, analyzerSha256: analyzerOutput.sha256,
     inventorySha256: reviewedInventorySha256, requestSha256: sha(bytes),
+    ...(elements && { checkpointReviewSha256: elements.sha256 }),
   };
 
   function gradeCapturedResponse({ archivedCaptureHash, delivery }) {
@@ -521,13 +542,14 @@ function prepareVerifiedClaimReview({ bound, archivedReportHash, observation, ob
     const record = { ...binding, archivedCaptureHash, responseSha256, usage: result.usage };
     try {
       if (result.outputLimitReached) throw new GradingEvidenceError('Independent grader output limit reached');
-      return { ...record, independentGrade: gradeClaimIdFindings(result.text, sample, review) };
+      const grade = elements ? gradeElementFindings : gradeClaimIdFindings;
+      return { ...record, independentGrade: grade(result.text, sample, review) };
     } catch (error) {
       if (!(error instanceof GradingEvidenceError)) throw error;
       return { ...record, independentGrade: null, independentGradeError: error.message };
     }
   }
-  return { ...binding, request, gradeCapturedResponse };
+  return { ...binding, request, gradeCapturedResponse, ...(elements && { reviewRows: structuredClone(inventory.reviewRows) }) };
 }
 
 module.exports = { readSources, runBoundPromptQuality, runPromptQualityRehearsal, prepareArchivedClaimReview, openArchivedClaimReview };
