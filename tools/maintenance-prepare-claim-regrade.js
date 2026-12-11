@@ -10,10 +10,10 @@ const { parseUnambiguousJson } = require('./maintenance-observed-live-transport'
 const { validateArchivedPromptQualityPlan } = require('./maintenance-prompt-quality');
 const { promptQualityLiveJournalDirectory } = require('./maintenance-prompt-quality-live');
 const { openArchivedClaimReview } = require('./maintenance-prompt-quality-runner');
-const { STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT } = require('./maintenance-prompt-quality-provider');
+const { STRICT_CITATION_FORMAT, FIXED_VERDICT_FORMAT, EVIDENCE_ELEMENT_FORMAT } = require('./maintenance-prompt-quality-provider');
 
 // Earlier manifests must continue to select the original request bytes.
-const citationFormats = new Map([[3, STRICT_CITATION_FORMAT], [4, FIXED_VERDICT_FORMAT]]);
+const citationFormats = new Map([[3, STRICT_CITATION_FORMAT], [4, FIXED_VERDICT_FORMAT], [5, EVIDENCE_ELEMENT_FORMAT]]);
 
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const parse = bytes => parseUnambiguousJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -51,7 +51,8 @@ function protectOutput(output, inputRoots) {
 function validateCases(manifest, plan, report) {
   const continued = plan.protocol.analyzerOutputLimitPolicy === 'continue';
   const citationFormat = citationFormats.get(manifest.v);
-  const fields = ['cases', ...(citationFormat ? ['citationFormat'] : []), ...(continued ? ['coverage'] : []),
+  const fields = ['cases', ...(manifest.v === 5 ? ['checkpointReviews'] : []),
+    ...(citationFormat ? ['citationFormat'] : []), ...(continued ? ['coverage'] : []),
     'planHash', 'reportHash', 'v'];
   assert.deepEqual(Object.keys(manifest).sort(), fields, 'Unexpected review manifest fields');
   assert.ok(citationFormat ? manifest.citationFormat === citationFormat : manifest.v === (continued ? 2 : 1),
@@ -88,6 +89,26 @@ function validateCases(manifest, plan, report) {
     filenames.add(item.inventoryFile.toLowerCase());
   }
   return observations;
+}
+
+function readCheckpointReviews(manifest, plan, directory) {
+  if (manifest.v !== 5) return undefined;
+  const refs = manifest.checkpointReviews;
+  const samples = new Set(plan.protocol.corpus.samples.map(sample => sample.id));
+  assert.ok(Array.isArray(refs) && refs.length === samples.size, 'A checkpoint review is required for every sample');
+  const names = new Set(manifest.cases.map(row => row.inventoryFile.toLowerCase()));
+  const reviews = new Map();
+  for (const ref of refs) {
+    assert.deepEqual(Object.keys(ref).sort(), ['file', 'sampleId', 'sha256'], 'Unexpected checkpoint review fields');
+    assert.ok(samples.has(ref.sampleId) && !reviews.has(ref.sampleId) && C.isHash(ref.sha256),
+      'Invalid or repeated checkpoint review');
+    assert.ok(typeof ref.file === 'string' && /^[a-z0-9][a-z0-9_.-]*$/i.test(ref.file) &&
+      !names.has(ref.file.toLowerCase()), 'Distinct plain checkpoint review filenames required');
+    const file = localPath(path.join(directory, ref.file));
+    reviews.set(ref.sampleId, { sha256: ref.sha256, bytes: checkedBytes(file, ref.sha256) });
+    names.add(ref.file.toLowerCase());
+  }
+  return reviews;
 }
 
 function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expectedManifestSha256, newOutputDirectory) {
@@ -129,11 +150,13 @@ function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expect
   const evidencePaths = localPaths(refs.map(ref => path.join(evidence, ref.sha256)));
   for (const [i, ref] of refs.entries()) attachments.set(ref.sha256, checkedBytes(evidencePaths[i], ref.sha256, ref.bytes));
   const prepare = openArchivedClaimReview({ plan, approvedPlanHash: manifest.planHash, report,
-    archivedReportHash: manifest.reportHash, attachments, citationFormat: manifest.citationFormat });
+    archivedReportHash: manifest.reportHash, attachments, citationFormat: manifest.citationFormat,
+    checkpointReviews: readCheckpointReviews(manifest, plan, inventories) });
   const inventoryPaths = manifest.cases.length ? localPaths(manifest.cases.map(item => path.join(inventories, item.inventoryFile))) : [];
   const temp = fs.mkdtempSync(path.join(path.dirname(output), '.claim-regrade-'));
   try {
     fs.mkdirSync(path.join(temp, 'requests'));
+    if (manifest.v === 5) fs.mkdirSync(path.join(temp, 'reviews'));
     const cases = manifest.cases.map((item, i) => {
       const row = records[i];
       const inventoryBytes = checkedBytes(inventoryPaths[i], item.inventorySha256);
@@ -142,7 +165,14 @@ function prepareBatch(archiveDirectory, inventoryDirectory, manifestFile, expect
       const caseId = 'case-' + String(i + 1).padStart(3, '0');
       const requestFile = 'requests/' + caseId + '.json';
       fs.writeFileSync(path.join(temp, requestFile), review.request.body, { flag: 'wx', mode: 0o600 });
-      return { caseId, requestFile, requestSha256: review.requestSha256, ...item,
+      let scopedReview;
+      if (manifest.v === 5) {
+        const reviewFile = 'reviews/' + caseId + '.json';
+        const bytes = Buffer.from(C.canonicalJson(review.reviewRows));
+        fs.writeFileSync(path.join(temp, reviewFile), bytes, { flag: 'wx', mode: 0o600 });
+        scopedReview = { reviewFile, reviewSha256: sha(bytes), checkpointReviewSha256: review.checkpointReviewSha256 };
+      }
+      return { caseId, requestFile, requestSha256: review.requestSha256, ...item, ...scopedReview,
         analyzerSha256: review.analyzerSha256, provider: row.provider, arm: row.arm,
         sampleId: row.sampleId, repetition: row.repetition };
     });

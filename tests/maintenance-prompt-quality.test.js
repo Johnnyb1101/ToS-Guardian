@@ -15,6 +15,9 @@ const { ANTHROPIC_INPUT_CHECK: anthropicInputCheck, createQualityFixture } = req
 const historicalPair = require('./maintenance-prompt-quality-observed-builds.json');
 const materialPair = require('./maintenance-prompt-quality-material-builds.json');
 const clausePair = require('./maintenance-prompt-quality-clause-builds.json');
+const { offlineComparisonHash, classifierHash, candidate, additionalOfflineSources } =
+  require('./maintenance-prompt-quality-opt-out-builds.json');
+const optOutPair = { offlineComparisonHash, builds: { baseline: clausePair.builds.candidate, candidate } };
 
 const fixture = createQualityFixture();
 const guardedFixture = createQualityFixture(undefined, { checkAnthropicInput: true });
@@ -153,7 +156,9 @@ test('continuing after an Analyzer output limit requires a newly signed deferred
   }
 });
 
-for (const [name, pair] of [['material-terms', materialPair], ['clause-grounding', clausePair]]) {
+for (const [name, pair] of [
+  ['material-terms', materialPair], ['clause-grounding', clausePair], ['scoped opt-out', optOutPair],
+]) {
   test(`the reviewed ${name} pair plans only capture stages for both providers`, {
     skip: process.platform !== 'win32' && 'Local plan creation requires a verified Windows journal path',
   }, () => {
@@ -235,6 +240,35 @@ test('the observed clause-grounding pair rejects the classifier digest, wrong bu
   assert.throws(() => Q.createPromptQualityProtocol({ ...spec, builds: freshWithWrongBaseline }), /Invalid pinned baseline release/u);
   const freshWithWrongCandidate = { ...spec.builds, candidate: prior.builds.baseline };
   assert.throws(() => Q.createPromptQualityProtocol({ ...spec, builds: freshWithWrongCandidate }), /Invalid pinned candidate release/u);
+});
+
+test('the reviewed scoped opt-out pair admits a fresh v2 observed protocol', () => {
+  const { spec, attachments } = createReviewedObservedFixture(optOutPair);
+  const protocol = Q.createPromptQualityProtocol(spec);
+  assert.deepEqual(Q.validatePromptQualityProtocol(protocol), { valid: true, reasons: [] });
+  assert.equal(protocol.v, 2);
+  assert.equal(protocol.offlineComparisonHash, offlineComparisonHash);
+  assert.equal(protocol.independentJudge.findingsFormat, 'claim-ids');
+  assert.ok(readSources(protocol, attachments).get('sample').checkpoints.has('email'));
+});
+
+test('the observed scoped opt-out pair rejects the classifier digest, wrong builds, and earlier protocol shapes', () => {
+  const { spec } = createReviewedObservedFixture(optOutPair);
+  const prior = createReviewedObservedFixture(clausePair).spec;
+  assertExactObservedAdmission(spec, classifierHash, prior);
+  for (const arm of ['baseline', 'candidate']) {
+    const builds = { ...spec.builds, [arm]: prior.builds.baseline };
+    assert.throws(() => Q.createPromptQualityProtocol({ ...spec, builds }), new RegExp('Invalid pinned ' + arm + ' release', 'u'));
+  }
+});
+
+test('observed scoped opt-out corpus rejects reused URLs and bytes from the reviewed exclusions', () => {
+  const { spec } = createReviewedObservedFixture(optOutPair);
+  for (const { url, sha256 } of [...clausePair.additionalOfflineSources, ...additionalOfflineSources]) {
+    assertOfflineSourceRejected(spec, url, sha256);
+  }
+  assertOfflineSourceRejected(spec, 'https://proton.me/legal/terms',
+    'bcce3938850e79a151bcd6c00f999826c7388b2e17afe0c962ef3c72ab60eb3e');
 });
 
 test('observed material-terms corpus rejects reused URLs and bytes', () => {
