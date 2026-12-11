@@ -18,6 +18,7 @@ const OWNER_UPLOAD_TIMEOUT_MS = 10_000;
 const OWNER_UPSTREAM_TIMEOUT_MS = 10_000;
 const MAX_SESSION_REQUEST_BYTES = 1024;
 const MAX_SESSION_RESPONSE_BYTES = 16 * 1024;
+const PUBLIC_GATEWAY_ORIGIN = 'http://tos-guardian-owner-session-gatew.railway.internal:8080';
 const ORDINARY_HOST = 'tos-guardian-proxy.railway.internal';
 const PRIVATE_HOST = 'tos-guardian-private-session.railway.internal';
 const HOP_HEADERS = [
@@ -93,8 +94,14 @@ function upstreamRequest(origin, options, onResponse) {
   return transport.request(origin, { ...options, rejectUnauthorized: true }, onResponse);
 }
 
-function forwardOrdinary(req, res, origin) {
+function forwardOrdinary(req, res, origin, atPublicEdge) {
   const headers = forwardHeaders(req.headers);
+  if (atPublicEdge) {
+    // Express trusts one proxy. Retain the edge's client address for the rate limiter.
+    const edgeClient = req.headers['x-forwarded-for']?.split(',').at(-1).trim();
+    headers['x-forwarded-for'] = net.isIP(edgeClient || '') ? edgeClient : req.socket.remoteAddress;
+    if (req.headers.host) headers.host = req.headers.host;
+  }
   const transferEncoding = req.headers['transfer-encoding'];
   if (transferEncoding && transferEncoding.toLowerCase() !== 'chunked') {
     req.resume();
@@ -115,6 +122,17 @@ function forwardOrdinary(req, res, origin) {
     res.writeHead(response.statusCode, response.statusMessage, forwardHeaders(response.headers));
     response.pipe(res);
   });
+  if (atPublicEdge) {
+    // Bound DNS/TCP setup; live ordinary responses may stream for much longer.
+    const timer = setTimeout(() => upstream.destroy(new Error('Ordinary upstream connection timed out')), 10_000);
+    timer.unref();
+    const connected = () => clearTimeout(timer);
+    upstream.once('socket', socket => {
+      if (socket.connecting) socket.once('connect', connected);
+      else connected();
+    });
+    upstream.once('close', connected);
+  }
   upstream.on('error', unavailable);
   req.on('error', error => upstream.destroy(error));
   res.on('close', () => { if (!res.writableFinished) upstream.destroy(); });
@@ -141,12 +159,12 @@ function parseJson(text) {
   }
 }
 
-function requestPrivate(res, origin, data) {
+function requestSession(res, origin, data, ownerHeaders) {
   const body = JSON.stringify(data);
   return new Promise((resolve, reject) => {
     const upstream = upstreamRequest(origin, {
       method: 'POST', path: SESSION_PATH,
-      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'accept': 'application/json' },
+      headers: { ...ownerHeaders, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'accept': 'application/json' },
       signal: AbortSignal.timeout(OWNER_UPSTREAM_TIMEOUT_MS),
     }, resolve);
     upstream.on('error', reject);
@@ -155,18 +173,23 @@ function requestPrivate(res, origin, data) {
   });
 }
 
-async function handleOwner(req, res, { state, origin, expectedCredential, expires, allowedExtensionOrigin }) {
-  function reject(status, error) {
-    req.resume();
-    sendJson(res, status, { error });
-  }
+function rejectOwner(req, res, status, error) {
+  req.resume();
+  sendJson(res, status, { error });
+}
 
-  if (state === 'invalid') return reject(503, 'private_session_unavailable');
+async function handleOwner(req, res, { state, origin, expectedCredential, expires, allowedExtensionOrigin }) {
+  if (state === 'invalid') return rejectOwner(req, res, 503, 'private_session_unavailable');
   const credentials = req.headersDistinct[OWNER_HEADER];
   if (state === 'expired' || Date.now() >= expires || credentials?.length !== 1 || !crypto.timingSafeEqual(expectedCredential,
       crypto.createHash('sha256').update(credentials[0]).digest())) {
-    return reject(401, 'invalid_owner_session');
+    return rejectOwner(req, res, 401, 'invalid_owner_session');
   }
+  return relaySession(req, res, origin, allowedExtensionOrigin, expires);
+}
+
+async function relaySession(req, res, origin, allowedExtensionOrigin, expires, ownerHeaders) {
+  const reject = (status, error) => rejectOwner(req, res, status, error);
   const origins = req.headersDistinct.origin;
   if (req.method !== 'POST' || req.url !== SESSION_PATH || origins?.length !== 1 || origins[0] !== allowedExtensionOrigin) {
     return reject(403, 'owner_session_out_of_scope');
@@ -186,13 +209,15 @@ async function handleOwner(req, res, { state, origin, expectedCredential, expire
       data.clientPolicyHash !== CLIENT_POLICY_HASH || Object.keys(data).length !== 2) {
     return reject(400, 'invalid_owner_session_request');
   }
+  if (ownerHeaders && req.trailersDistinct?.[OWNER_HEADER]) return reject(401, 'invalid_owner_session');
   if (Date.now() >= expires) return reject(401, 'invalid_owner_session');
 
   let payload;
   try {
-    const response = await requestPrivate(res, origin, { provider: data.provider, clientPolicyHash: CLIENT_POLICY_HASH });
+    const response = await requestSession(res, origin, { provider: data.provider, clientPolicyHash: CLIENT_POLICY_HASH }, ownerHeaders);
     if (response.statusCode !== 200) {
       response.destroy();
+      if (ownerHeaders && response.statusCode === 401) return sendJson(res, 401, { error: 'invalid_owner_session' });
       return sendJson(res, response.statusCode === 503 ? 503 : 502, { error: 'private_session_unavailable' });
     }
     const received = await readLimited(response, MAX_SESSION_RESPONSE_BYTES);
@@ -215,15 +240,21 @@ function buildGateway(config, readCredential) {
   if (!ordinary) throw new Error('Invalid ordinary gateway upstream');
   const owner = configureOwnerRoute(config, ordinary, transport, readCredential);
 
+  const server = createRoutingServer(ordinary, (req, res) => handleOwner(req, res, owner), false);
+  return { server, ownerState: owner.state };
+}
+
+function createRoutingServer(ordinary, markedRequest, atPublicEdge) {
   const server = http.createServer({
     maxHeaderSize: 16 * 1024,
   }, (req, res) => {
-    if (req.headersDistinct[OWNER_HEADER] || listedHeaders(req.headers.trailer).includes(OWNER_HEADER)) {
-      handleOwner(req, res, owner).catch(() => {
+    if (req.headersDistinct[OWNER_HEADER] || listedHeaders(req.headers.trailer).includes(OWNER_HEADER) ||
+        (atPublicEdge && listedHeaders(req.headers.connection).includes(OWNER_HEADER))) {
+      markedRequest(req, res).catch(() => {
         sendJson(res, 400, { error: 'invalid_owner_session_request' });
       });
     } else if (/^\/(?![\/\\])/.test(req.url) && !req.url.includes('#')) {
-      forwardOrdinary(req, res, ordinary);
+      forwardOrdinary(req, res, ordinary, atPublicEdge);
     } else {
       req.resume();
       sendJson(res, 400, { error: 'invalid_request_target' });
@@ -232,7 +263,35 @@ function buildGateway(config, readCredential) {
 
   // A header count cap can hide a marker after many small headers. The byte cap still applies.
   server.maxHeadersCount = 0;
-  return { server, ownerState: owner.state };
+  return server;
+}
+
+// The public listener runs separately from both analyzers. Only the fixed gateway
+// receives the marker and decides whether the credential is still authorized.
+function createPublicSessionIngress({ ordinaryOrigin, gatewayOrigin = PUBLIC_GATEWAY_ORIGIN, loopbackTestOnly = false }) {
+  let ordinary, gateway;
+  if (loopbackTestOnly === true) {
+    ordinary = upstreamOrigin(ordinaryOrigin, null, { loopbackTestOnly: true });
+    gateway = upstreamOrigin(gatewayOrigin, null, { loopbackTestOnly: true });
+    if (ordinary?.port === gateway?.port) throw new Error('Ingress needs distinct loopback upstreams');
+  } else {
+    if (['http://127.0.0.1:3000', 'http://tos-guardian-ordinary-proxy.railway.internal:3000'].includes(ordinaryOrigin)) {
+      ordinary = new URL(ordinaryOrigin);
+    }
+    if (gatewayOrigin === PUBLIC_GATEWAY_ORIGIN) gateway = new URL(gatewayOrigin);
+  }
+  if (!ordinary || !gateway) throw new Error('Invalid public ingress upstreams');
+
+  return createRoutingServer(ordinary, async (req, res) => {
+    const values = req.headersDistinct[OWNER_HEADER];
+    const hop = listedHeaders(req.headers.connection);
+    if (hop.includes(OWNER_HEADER) || hop.includes('origin') || listedHeaders(req.headers.trailer).includes(OWNER_HEADER) ||
+        values?.length !== 1 || !sessionCredential(values[0])) {
+      return rejectOwner(req, res, 401, 'invalid_owner_session');
+    }
+    const headers = { [OWNER_HEADER]: values[0], origin: OWNER_EXTENSION_ORIGIN };
+    return relaySession(req, res, gateway, OWNER_EXTENSION_ORIGIN, Infinity, headers);
+  }, true);
 }
 
 function createOwnerGateway(config) {
@@ -288,4 +347,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createOwnerGateway, startOwnerGateway };
+module.exports = { createOwnerGateway, startOwnerGateway, createPublicSessionIngress };

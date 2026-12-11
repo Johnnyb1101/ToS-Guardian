@@ -30,6 +30,25 @@ node release-control/private-owner-gateway.js $gatewayConfig
 
 The gateway configuration takes `listenHost`, `listenPort`, `ownerCredentialFile`, `ownerExpiresAt`, `ordinaryOrigin` and `privateOrigin`. Use the same expiry as the exporter. The production upstream names are `tos-guardian-proxy.railway.internal` and `tos-guardian-private-session.railway.internal`. Verified HTTPS is the default. `privateMeshHttp` allows explicit HTTP service origins on the private mesh. The gateway listens on loopback by default. `behindTlsTerminator` enables a service listener behind the authoritative HTTPS entry point, which must supply trusted forwarding headers. Keep the upstreams inaccessible to untrusted clients. Switching the existing public hostname to a gateway would be a separate deployment.
 
+## Public hostname listener
+
+The public listener runs as a separate process at the extension's existing HTTPS hostname. It streams ordinary requests to the original proxy. For a marked request it checks the method, path, extension origin and body, then sends the pass only to the private owner gateway. That gateway checks the pass and its expiry. The public listener accepts a successful response only for the pinned release with a nonempty session token. A rejected owner request ends there.
+
+Start the listener with `node release-control/public-session-ingress.js <absolute-config-path>`. This example uses the original proxy on port 3000 in the same network namespace.
+
+```json
+{
+  "listenHost": "::",
+  "listenPort": 8081,
+  "behindTlsTerminator": true,
+  "ordinaryOrigin": "http://127.0.0.1:3000"
+}
+```
+
+A separately hosted ordinary backend can use the reserved configuration value `http://tos-guardian-ordinary-proxy.railway.internal:3000`. Provision and verify that destination before selecting it. The fixed owner destination is the deployed gateway at `http://tos-guardian-owner-session-gatew.railway.internal:8080`. Give the ingress its own reviewed artifact and identity. Only the original proxy and private gateway need their respective secrets.
+
+A future public rollout requires a trusted HTTPS edge that retains the extension's hostname and constrains access to the listener. The ordinary proxy trusts one forwarding hop. Verify that the edge supplies the rightmost client IP and that clients and other services cannot supply it directly. Check the ordinary proxy's existing release and rate-limit behavior on that topology before switching the public target. The owner profile still needs the scoped Chrome policy and a short-lived gateway window described above. This listener covers the free session check. Analysis traffic follows the ordinary route.
+
 ## Offline verification
 
 Run `npm run test:private-owner-session` for the self-contained checks. The PostgreSQL integration creates a disposable TLS-enabled PostgreSQL 17 cluster. It takes the local PostgreSQL binary directory, OpenSSL executable, scratch directory, and the two pinned proxy migration files. The Chrome integration runs inside a disposable network-disabled Windows Sandbox and uses loopback fixtures and a throwaway policy. The two browser tests refuse the host account. Run them in a disposable guest with the checkout, Chrome, Node and a read-only copy of the pinned extension available locally. The optional pinned image arguments exercise both provider selections on the database populated by the activation test.
