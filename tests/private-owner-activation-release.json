@@ -1,0 +1,61 @@
+{
+  "release": {
+    "config": {
+      "lessons": [],
+      "policy": {
+        "cache": {
+          "shared": "disabled"
+        },
+        "limits": {
+          "analyzerSourceChars": 100000,
+          "completionTokens": 2400,
+          "criticSourceChars": 100000,
+          "criticSummaryChars": 30000,
+          "juryCompletionTokens": 8000,
+          "maxLessonsPerTarget": 12
+        },
+        "models": {
+          "anthropic": {
+            "default": "claude-sonnet-4-6",
+            "escalated": "claude-opus-4-8",
+            "jury": "claude-opus-5"
+          },
+          "openai": {
+            "default": "gpt-4o-mini",
+            "escalated": "gpt-4o",
+            "jury": "gpt-4o"
+          }
+        },
+        "promptHashes": {
+          "analyzer": "72475231335741c56b9b7ea67ae8b414100fbd6f2712f7553eefcc9af246703a",
+          "critic": "d76ac0d64a5330b288c4baaf0371f8b5ee757758efa0adcc48710662d9eb8319",
+          "jury": "47c5056abd7ce9fb60875dbe24098e73973abf8ee90baaf038a50c11d273fc81"
+        },
+        "rubricHash": "6e0687ecfef477e4532265d86564340bf84333d21b68205d9803d68345dbeee1",
+        "selection": {
+          "canary": "whole-release-only",
+          "order": "explicit",
+          "overflow": "reject",
+          "scope": "all-or-document-type"
+        },
+        "versions": {
+          "baselineSchema": "bad19ae54be34222c66ed9e6db976cdf18b1cdf972e2e0941ec69eabbb97f550",
+          "classifier": "9ac07ed43ca20627c1ab75fd8545a02408e4c19add29f1fb53d97ba9f8598758",
+          "escalation": "0413aa19ffcde134fe361520eb4223d6b2bd8170873e328f5b1d121494089130",
+          "evaluator": "512d03a28ab4dd534c72c88907f36c57452bc0be7562820006580b882837c1d4",
+          "excerpt": "512d03a28ab4dd534c72c88907f36c57452bc0be7562820006580b882837c1d4",
+          "migrationManifest": "b65ee69e82915b69ac3593ef3d95160a49e59a5a6604f9468ce0e17856948813",
+          "pipeline": "512d03a28ab4dd534c72c88907f36c57452bc0be7562820006580b882837c1d4",
+          "promptComposition": "19682ddcfa256021e2450209cc0022508e27bb35c727a868ac42148383eb7a6e",
+          "resolver": "07c2982fe544b193ba5b645208470a60b7488f08876823b37bc699fad145918b",
+          "serverPipeline": "42aa8c9690cd9a93a49cd02c5359d57e0a191ac71ed64b9170e434dc16228393",
+          "siteLookup": "8618843323a607f6e96380edf3342c9e5b6dcb471766a88974bb64e8ecfbaa55",
+          "storageSchema": "0812236bcd93bacaffa5699b90905ba65f32298a5e83d144b7ed449bb36aba59"
+        }
+      },
+      "sites": []
+    },
+    "configHash": "e0adb4c690c7644dd00bcfb4624d5191af9a11b2bdd40820446d843f8fcaf8af",
+    "v": 2
+  }
+}
