@@ -290,6 +290,7 @@ function applyDeterministicGrounding(verdict, analysisSummary, sourceText) {
   // `flags` so the logged concern count matches the per-section verdicts. (FIXPLAN #11)
   if (!Array.isArray(verdict.adjustments)) verdict.adjustments = [];
 
+  // Keep the Critic's deletion verdict. The required heading alone contains the word 'deletion'.
   if (verdict.dataSelling === 'unsupported' && hasFinancialSharingGrounding(analysis, source)) {
     verdict.dataSelling = 'grounded';
     verdict.adjustments.push('dataSelling: deterministic grounding matched financial privacy notice categories');
@@ -303,11 +304,6 @@ function applyDeterministicGrounding(verdict, analysisSummary, sourceText) {
   if (verdict.howToOptOut === 'unsupported' && hasFinancialHowToGrounding(analysis, source)) {
     verdict.howToOptOut = 'grounded';
     verdict.adjustments.push('howToOptOut: deterministic grounding matched financial privacy notice contact instructions');
-  }
-
-  if (verdict.dataDeletion === 'unsupported' && hasDeletionGrounding(analysis, source)) {
-    verdict.dataDeletion = 'grounded';
-    verdict.adjustments.push('dataDeletion: deterministic grounding matched manage/delete data instructions');
   }
 }
 
@@ -340,12 +336,6 @@ function hasFinancialHowToGrounding(analysis, source) {
   const sourceHasContact = /1[-–—\s]?888[-–—\s]?817[-–—\s]?2970|1[-–—\s]?888[-–—\s]?480[-–—\s]?3282|manage your data|global privacy control|unsubscribe/i.test(source);
   const analysisHasContact = /1[-–—\s]?888[-–—\s]?817[-–—\s]?2970|1[-–—\s]?888[-–—\s]?480[-–—\s]?3282|manage your data|global privacy control|unsubscribe/i.test(analysis);
   return sourceHasContact && analysisHasContact;
-}
-
-function hasDeletionGrounding(analysis, source) {
-  const sourceHasDeletion = /delete|deletion|manage your data|request.*personal information|access.*or.*delete/i.test(source);
-  const analysisHasDeletion = /delete|deletion|manage your data|request.*personal information/i.test(analysis);
-  return sourceHasDeletion && analysisHasDeletion;
 }
 
 function buildCriticSourceExcerpt(sourceText) {

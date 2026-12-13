@@ -199,6 +199,89 @@ const popupSender = {
   requests.shift();
   check('A truncated critic answer fails as unparseable, not as an exception', truncated && truncated.failed && truncated._reason === 'unparseable', JSON.stringify(truncated));
 
+  const childDeletion = 'If we learn that a child under 13 made a request for information, we reply and then delete identifying information.';
+  const deletionCases = [
+    {
+      name: 'Child deletion promise without its request condition',
+      source: childDeletion,
+      claim: 'If we learn a child under 13 made any request, we reply and then delete identifying information.',
+      flag: 'dataDeletion: the claim omits the request for information condition',
+      optOutRights: 'vague',
+      expectedScore: 70
+    },
+    {
+      name: 'Deletion keyword only in the summary heading',
+      source: childDeletion,
+      claim: 'Any member can permanently erase their account and associated records.',
+      flag: 'dataDeletion: the policy does not give all members an erasure right',
+      expectedScore: 80
+    },
+    {
+      name: 'Spam removal offered as support for account deletion',
+      source: 'Our moderators can delete spam messages.',
+      claim: 'Any member can delete their account and all associated records.',
+      flag: 'dataDeletion: spam moderation does not establish an account deletion right',
+      expectedScore: 80
+    },
+    {
+      name: 'Child deletion promise with its request condition',
+      source: childDeletion,
+      claim: 'When the service learns that a child under 13 requested information, it replies before deleting identifying information.',
+      expectedScore: 100
+    }
+  ];
+  for (const { name, source, claim, flag, optOutRights = 'grounded', expectedScore } of deletionCases) {
+    const summary = `📥 WHAT THEY COLLECT
+The service collects account email addresses and device information to operate the service.
+
+🔴 DATA SELLING & SHARING
+Service providers receive device information for security monitoring.
+
+🔴 OPT-OUT RIGHTS
+${optOutRights === 'vague' ? 'You can manage your advertising choices.' : 'You can opt out of targeted ads.'}
+
+📋 HOW TO OPT OUT RIGHT NOW
+Open Settings, then Privacy, and turn off Targeted Ads.
+
+🟡 AUTO-RENEWAL & BILLING
+No automatic charges.
+
+🟢 DATA DELETION RIGHTS
+${claim}`;
+    const sourceText = [
+      'We collect account email addresses and device information to operate the service.',
+      'We give device information to service providers for security monitoring.',
+      'You can opt out of targeted ads by turning off Targeted Ads under Settings > Privacy.',
+      'We do not charge automatically.',
+      source
+    ].join('\n');
+    const dataDeletion = flag ? 'unsupported' : 'grounded';
+    const flags = flag ? [flag] : [];
+    if (optOutRights === 'vague') flags.push('optOutRights: the summary does not name the advertising choice');
+    responses.push({
+      status: 200,
+      body: {
+        text: JSON.stringify({
+          dataCollection: 'grounded', dataSelling: 'grounded', optOutRights,
+          howToOptOut: 'grounded', autoRenewal: 'skipped', dataDeletion, flags
+        }),
+        model: 'server-model', stopReason: 'end_turn'
+      }
+    });
+    const verdict = await context.runCritic(summary, sourceText);
+    requests.shift();
+    check(`${name} preserves the deletion verdict, flags, and adjustments`,
+      verdict?.dataDeletion === dataDeletion && JSON.stringify(verdict.flags) === JSON.stringify(flags) &&
+        verdict.adjustments.length === 0, JSON.stringify(verdict));
+    const evaluation = context.evaluateAnalysis(summary, verdict);
+    check(`${name} scores ${expectedScore}`, evaluation.score === expectedScore,
+      JSON.stringify({ score: evaluation.score, issues: evaluation.issues }));
+    if (optOutRights === 'vague') {
+      check('The broadened deletion promise and vague opt-out together fail and escalate',
+        !evaluation.passed && evaluation.escalate && evaluation.issues.includes('critic: dataDeletion unsupported by source'));
+    }
+  }
+
   responses.push({
     status: 200,
     body: {
