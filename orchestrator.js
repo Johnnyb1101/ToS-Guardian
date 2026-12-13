@@ -241,9 +241,7 @@ if (domain && fetched) {
     cacheOutcome = 'stale-fingerprint';
     console.log("[Orchestrator] Source documents changed since cached (fingerprint mismatch) — re-analyzing");
   } else {
-    const cachedEvaluation = validateEvaluation(
-      evaluateAnalysis(stripInjectionWarning(stripHeadlineChrome(stripEvalChrome(supabaseResult.summary))))
-    );
+    const cachedEvaluation = evaluateCachedSummary(supabaseResult.summary);
     if (isCacheableEvaluation(cachedEvaluation)) {
       // Keep the stored trusted bottom line + risk badge (gated at write time) by
       // stripping only the confidence chrome, which is recomposed just below.
@@ -697,6 +695,20 @@ function validateEvaluation(rawEvaluation) {
     passed: false,
     escalate: true
   };
+}
+
+function evaluateCachedSummary(summary) {
+  // Only the single badge written just before the cache stamps may limit the score.
+  // Reject ambiguous entries and regenerate all confidence text locally.
+  if (summary.match(/\btg-eval-badge\b/gi)?.length !== 1) return null;
+  const badge = summary.match(/\n<div class="tg-eval-badge tg-eval-(strong|adequate)">Analysis confidence: (Strong|Adequate) \((\d{2}|100)\/100\)<\/div>\s*<!--tg-schema:\d+-->\s*<!--tg-fp:[0-9a-f]+-->\s*$/);
+  if (!badge) return null;
+  const [, cssLabel, label, digits] = badge;
+  const score = Number(digits);
+  if (cssLabel !== label.toLowerCase() || label !== analysisLabelForScore(score)) return null;
+
+  const body = stripInjectionWarning(stripHeadlineChrome(stripEvalChrome(summary)));
+  return validateEvaluation(evaluateAnalysis(body, null, score));
 }
 
 function isCacheableEvaluation(evaluation) {

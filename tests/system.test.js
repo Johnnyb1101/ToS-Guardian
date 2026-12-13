@@ -240,17 +240,19 @@ function adequateSummary(marker = '') {
 // only re-analyzes when the fresh fetch is itself a credible legal document.)
 const DEFAULT_FETCHED_TEXT = '=== TERMS OF SERVICE ===\nYou agree to binding arbitration. Limitation of liability and indemnification apply.\n\n=== PRIVACY POLICY ===\nInformation we collect: personal information. We may share your information with affiliates, nonaffiliates, joint marketing partners, and service providers. Your rights include the ability to opt out and request deletion. Cookies and consent apply.';
 
-// A stored Supabase entry carries the cache-schema stamp AND a content fingerprint
-// the orchestrator appends at write time. Cached fixtures must include both so they
-// pass the freshness checks in the cache-read path and actually exercise the cache
-// logic rather than being re-analyzed as stale. (Also keeps a risk div for the
-// badge-rebuild assertions.) `fingerprintText` defaults to the fetcher's text so
-// the fingerprint matches; pass different text to simulate a changed document.
-function cachedEntry(summary, fingerprintText = DEFAULT_FETCHED_TEXT) {
-  return summary +
-    '\n<div class="tg-risk tg-risk-moderate">⚠️ Moderate concern</div>' +
-    '\n' + context.cacheSchemaStamp() +
-    '\n' + context.contentFingerprintStamp(fingerprintText);
+function confidenceBadge(label, score, cssLabel = label.toLowerCase()) {
+  return '<div class="tg-eval-badge tg-eval-' + cssLabel + '">Analysis confidence: ' + label + ' (' + score + '/100)</div>';
+}
+
+// Match the confidence badge, schema and fingerprint written by the orchestrator.
+function cachedEntry(summary, fingerprintText = DEFAULT_FETCHED_TEXT, badges = [confidenceBadge('Strong', 100)]) {
+  return [
+    summary,
+    '<div class="tg-risk tg-risk-moderate">⚠️ Moderate concern</div>',
+    ...badges,
+    context.cacheSchemaStamp(),
+    context.contentFingerprintStamp(fingerprintText)
+  ].join('\n');
 }
 
 async function runTest(fn) {
@@ -363,6 +365,83 @@ async function runTest(fn) {
     mustFalse('formatSummary', 'legacy cache has no other terms card', false,
       context.formatSummary(got.summary, got.optOutLinks).includes('📌 OTHER IMPORTANT TERMS'));
   });
+
+  await runTest(async () => {
+    storageData.tosGuardianDebug = true;
+    storageData.tosGuardianObserver = { enabled: true, port: 3123 };
+    storageData.opusEscalationData = { count: 5, resetAt: mockNow + 86400000 };
+    spies.runCritic.impl = async () => ({
+      dataCollection: 'grounded', dataSelling: 'grounded', optOutRights: 'grounded',
+      howToOptOut: 'grounded', autoRenewal: 'skipped', dataDeletion: 'unsupported'
+    });
+
+    const fresh = await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
+    const freshEvents = spies.observerSink.calls.map(([event]) => event);
+    const freshEpisode = context.assembleEpisode(freshEvents);
+    mustEqual('observer', 'fresh deletion concern hits the escalation cap', 'cap', freshEpisode.stages.escalate?.reason);
+    mustTrue('runOrchestrator', 'fresh result is Adequate (80/100)', true,
+      fresh.summary.includes('Analysis confidence: Adequate (80/100)'));
+    const [, savedSummary, , savedLinks] = spies.saveAnalysis.calls[0] || [];
+    mustEqual('saveAnalysis', 'saves the exact fresh confidence badge', fresh.summary, savedSummary);
+
+    spies.readFromSupabase.impl = async () => ({ summary: savedSummary, optOutLinks: savedLinks });
+    const cached = await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
+    const badges = [...cached.summary.matchAll(/<div class="tg-eval-badge[^"]*">([^<]+)<\/div>/g)]
+      .map(([, badge]) => badge);
+    mustDeep('runOrchestrator', 'cache hit keeps exactly one Adequate (80/100) badge',
+      ['Analysis confidence: Adequate (80/100)'], badges);
+    mustTrue('runOrchestrator', 'cache hit includes an Adequate warning', true,
+      cached.summary.includes('<div class="tg-eval-warning">⚠️ Partial analysis'));
+    mustEqual('analyzeWithModel', 'cache hit does not repeat Analyzer work', 1, spies.analyzeWithModel.calls.length);
+    mustEqual('runCritic', 'cache hit does not repeat Critic work', 1, spies.runCritic.calls.length);
+    const latest = storageData.tosGuardianLastResult;
+    mustDeep('writeDebugResult', 'cache hit reports the displayed score', [80, true], [latest?.score, latest?.cached]);
+    const cachedEvents = spies.observerSink.calls.slice(freshEvents.length).map(([event]) => event);
+    const cachedEpisode = context.assembleEpisode(cachedEvents);
+    const cachedVerdict = cachedEpisode.stages.verdict;
+    mustDeep('observer', 'cache hit reports the displayed score', [80, true], [cachedVerdict?.score, cachedVerdict?.cached]);
+  });
+
+  await runTest(async () => {
+    const summary = cachedEntry(strongSummary('The privacy settings page timed out.'));
+    spies.readFromSupabase.impl = async () => ({ summary, optOutLinks: [] });
+    const got = await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
+    mustTrue('runOrchestrator', 'lower local score wins over a higher stored score', true,
+      got.summary.includes('Analysis confidence: Adequate (80/100)'));
+    mustEqual('analyzeWithModel', 'a lower passing local score keeps the cache hit', 0, spies.analyzeWithModel.calls.length);
+  });
+
+  for (const [label, score] of [['Adequate', 75], ['Adequate', 94], ['Strong', 95]]) {
+    await runTest(async () => {
+      const body = '<div class="tg-eval-warning">Stale warning</div>\n' + strongSummary('score boundary');
+      const badge = confidenceBadge(label, score);
+      const summary = cachedEntry(body, DEFAULT_FETCHED_TEXT, [badge]);
+      spies.readFromSupabase.impl = async () => ({ summary, optOutLinks: [] });
+      const got = await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
+      mustTrue('runOrchestrator', 'preserves cached confidence at ' + score, true,
+        got.summary.includes(badge) && spies.analyzeWithModel.calls.length === 0);
+      mustFalse('runOrchestrator', 'discards stale warning text at ' + score, false, got.summary.includes('Stale warning'));
+    });
+  }
+
+  const validBadge = confidenceBadge('Strong', 100);
+  for (const [reason, badges] of [
+    ['missing', []],
+    ['duplicate', [validBadge, confidenceBadge('Adequate', 80)]],
+    ['malformed', [confidenceBadge('Strong', '100.0')]],
+    ['malformed duplicate', [confidenceBadge('Strong', 'bad'), validBadge]],
+    ['label and score disagree', [confidenceBadge('Strong', 80)]],
+    ['CSS class and label disagree', [confidenceBadge('Strong', 100, 'adequate')]],
+    ['out of bounds', [confidenceBadge('Strong', 101)]],
+    ['below passing', [confidenceBadge('Failed', 74)]]
+  ]) {
+    await runTest(async () => {
+      const summary = cachedEntry(strongSummary('invalid confidence fixture'), DEFAULT_FETCHED_TEXT, badges);
+      spies.readFromSupabase.impl = async () => ({ summary, optOutLinks: [] });
+      await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
+      mustEqual('analyzeWithModel', `re-analyzes invalid stored confidence — ${reason}`, 1, spies.analyzeWithModel.calls.length);
+    });
+  }
 
   await runTest(async () => {
     const terms = '\n📌 OTHER IMPORTANT TERMS\n- **Arbitration**: Disputes go to arbitration.';

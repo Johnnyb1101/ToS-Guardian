@@ -237,7 +237,14 @@ function isGenuineRetrievalFailure(analysisText, criticVerdict = null) {
   return mentionsRetrievalFailure(analysisText) && coreCriticGroundedCount(criticVerdict) < 2;
 }
 
-function evaluateAnalysis(analysisText, criticVerdict = null) {
+// Thresholds per ESCALATION-001. Cached badges must agree with these same bands.
+function analysisLabelForScore(score) {
+  if (score >= 95) return 'Strong';
+  if (score >= 75) return 'Adequate';
+  return 'Failed';
+}
+
+function evaluateAnalysis(analysisText, criticVerdict = null, scoreCeiling = 100) {
   if (!analysisText || typeof analysisText !== 'string') {
     return {
       score: 0,
@@ -357,12 +364,13 @@ function evaluateAnalysis(analysisText, criticVerdict = null) {
 
   score = Math.max(0, Math.min(100, score));
 
-  // Thresholds per ESCALATION-001
-  // Strong = 95+, Adequate = 75-94, Failed = below 75
-  let label;
-  if (score >= 95)      label = 'Strong';
-  else if (score >= 75) label = 'Adequate';
-  else                  label = 'Failed';
+  // A cache read has no Critic verdict to reproduce the original deductions.
+  // Limit confidence after local checks so we never add back or double-count points.
+  if (score > scoreCeiling) {
+    score = scoreCeiling;
+    issues.push('confidence limited by cached score');
+  }
+  const label = analysisLabelForScore(score);
 
   let warning = null;
   if (genuineRetrievalFailure) {
