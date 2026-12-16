@@ -1025,6 +1025,38 @@ Not covered in this document.`;
     stripped.includes('Body text') && stripped.includes('More body'));
 }
 
+{
+  const heading = '🔴 OPT-OUT RIGHTS';
+  const bullet = '- **Profiling opt-out rights** apply in certain legally defined circumstances. Omni says it doesn’t engage in legally defined profiling.';
+  const section = `${heading}\n- You can object.\n${bullet}\n- Other choices remain available.`;
+  const cases = [
+    ['preserves the profiling bullet under a single heading', section, section],
+    ['recognizes a plain heading', 'Opt out rights\nContact support.', `${heading}\nContact support.`],
+    ['keeps text after a marked heading', '🔴 OPT-OUT RIGHTS Contact support.', `${heading}\nContact support.`],
+    ['preserves inline bold content', '**OPT-OUT RIGHTS:** **Ads** are optional.', `${heading}\n**Ads** are optional.`],
+    ['recognizes an inline dash', 'OPT-OUT RIGHTS - Limit ads.', `${heading}\nLimit ads.`],
+    ['preserves bold content adjacent to a colon', 'OPT-OUT RIGHTS:**Ads** are optional.',
+      `${heading}\n**Ads** are optional.`],
+    ['handles spaces inside a bold title', '** OPT OUT RIGHTS **\nBody', `${heading}\nBody`],
+    ['handles spaced bold text after a marker', '🔴 ** OPT OUT RIGHTS **\nBody', `${heading}\nBody`],
+    ['preserves an italicized phrase in a list', '* *Opt-out rights* may vary by state.'],
+    ['leaves a bold subject in prose alone', '**Opt-out rights** depend on where you live.'],
+    ['leaves references in body text alone', 'Review your opt-out rights before signing.\nOpt-out rights may vary by state.'],
+    ['keeps a bold bullet label intact', '- **Opt-out rights:** Contact support.'],
+    ['keeps a Markdown list item intact', '* Opt-out rights: Contact support.'],
+    ['normalizes decorated headings with CRLF', 'Before\r\n\r\n  ## **🔴 🔴 Opt Out Rights**  \r\n\r\nBody',
+      `Before\n${heading}\nBody`],
+    ['keeps bold text on the next line', 'OPTOUT RIGHTS\n**Marketing** is optional.',
+      `${heading}\n**Marketing** is optional.`],
+    ['keeps text after an inline heading delimiter', '**OPT-OUT RIGHTS**: Limit ads.',
+      `${heading}\nLimit ads.`],
+    ['keeps the final terms section literal', '🟢 DATA DELETION RIGHTS\nAsk us.\r\n📌 OTHER IMPORTANT TERMS\r\nSee opt-out rights for limits.']
+  ];
+  for (const [name, input, expected = input] of cases) {
+    mustEqual('normalizeAnalysisHeaders', name, expected, utils.normalizeAnalysisHeaders(input));
+  }
+}
+
 // Bold/no-hyphen opt-out header should normalize to the canonical OPT-OUT header.
 {
   const got = utils.normalizeAnalysisHeaders('**OPT OUT RIGHTS**\nBody');

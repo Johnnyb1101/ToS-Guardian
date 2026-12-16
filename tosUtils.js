@@ -821,6 +821,26 @@ function contentFingerprintMatches(summary, liveText) {
   return stamped === contentFingerprint(liveText);
 }
 
+// Only standalone titles or clearly marked inline sections qualify. A phrase
+// like "Profiling opt-out rights" inside a bullet must stay in the body.
+function normalizeOptOutHeadings(text) {
+  const candidate = /(?:^|[\r\n]+)([ \t#*🔴📋🟡🟢]*)OPT[- ]?OUT RIGHTS\b([^\r\n]*)([\r\n]*)/gimu;
+  return text.replace(candidate, (line, prefix, tail, breaks) => {
+    if (/^[ \t]*\*[ \t]/.test(prefix)) return line; // Markdown list item
+
+    // A colon can sit inside or outside the title's Markdown emphasis.
+    let body = tail.trimStart();
+    if (prefix.includes('**')) body = body.replace(/^(:?)\*\*/, '$1').trimStart();
+    else if (prefix.includes('*')) body = body.replace(/^(:?)\*/, '$1').trimStart();
+
+    const separator = /^(?:[:–—]|-(?=[ \t]))/;
+    if (body && !separator.test(body) && !/[🔴📋🟡🟢]/u.test(prefix)) return line;
+
+    body = body.replace(separator, '').trimStart();
+    return '\n🔴 OPT-OUT RIGHTS\n' + (body ? body + breaks : '');
+  });
+}
+
 function normalizeAnalysisHeaders(summary) {
   const headerMap = [
     { pattern: /[🧭🔴📋🟡🟢]*\s*\*{0,2}\s*[🧭]*\s*\*{0,2}\s*BOTTOM LINE\s*\*{0,2}/gi, replacement: '🧭 BOTTOM LINE' },
@@ -830,7 +850,6 @@ function normalizeAnalysisHeaders(summary) {
     // prose and would be corrupted into a header.
     { pattern: /[🔴📋🟡🟢📥]*\s*\*{0,2}\s*[🔴📋🟡🟢📥]*\s*\*{0,2}\s*WHAT\s+(DATA\s+)?(THEY|WE)\s+COLLECT\s*\*{0,2}/gi, replacement: '📥 WHAT THEY COLLECT' },
     { pattern: /[🔴📋🟡🟢]*\s*\*{0,2}\s*[🔴📋🟡🟢]*\s*\*{0,2}\s*DATA\s+(SELLING|SHARING)\s*(?:&|and)\s*SHARING\s*\*{0,2}/gi, replacement: '🔴 DATA SELLING & SHARING' },
-    { pattern: /[🔴📋🟡🟢]*\s*\*{0,2}\s*[🔴📋🟡🟢]*\s*\*{0,2}\s*OPT[- ]?OUT RIGHTS\s*\*{0,2}/gi, replacement: '🔴 OPT-OUT RIGHTS' },
     { pattern: /[🔴📋🟡🟢]*\s*\*{0,2}\s*[🔴📋🟡🟢]*\s*\*{0,2}\s*HOW TO OPT OUT RIGHT NOW\s*\*{0,2}/gi, replacement: '📋 HOW TO OPT OUT RIGHT NOW' },
     { pattern: /[🔴📋🟡🟢]*\s*\*{0,2}\s*[🔴📋🟡🟢]*\s*\*{0,2}\s*AUTO[- ]?RENEWAL\s*[&]\s*BILLING\s*\*{0,2}/gi, replacement: '🟡 AUTO-RENEWAL & BILLING' },
     { pattern: /[🔴📋🟡🟢]*\s*\*{0,2}\s*[🔴📋🟡🟢]*\s*\*{0,2}\s*DATA DELETION RIGHTS\s*\*{0,2}/gi, replacement: '🟢 DATA DELETION RIGHTS' }
@@ -839,7 +858,7 @@ function normalizeAnalysisHeaders(summary) {
   // Keep the final section outside the legacy substitutions, which also match
   // heading phrases in body text.
   const terms = findOtherImportantTerms(summary);
-  let normalized = terms ? summary.slice(0, terms.index) : summary;
+  let normalized = normalizeOptOutHeadings(terms ? summary.slice(0, terms.index) : summary);
   for (const { pattern, replacement } of headerMap) {
     normalized = normalized.replace(pattern, '\n' + replacement + '\n');
   }
