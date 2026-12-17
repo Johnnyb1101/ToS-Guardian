@@ -63,9 +63,9 @@ function validReleasePin(value) {
 }
 
 async function beginReleaseSession() {
-  const settings = await browser.storage.local.get(['selectedProvider']);
+  const settings = await browser.storage.local.get(['selectedProvider', 'ollamaBaseUrl']);
   const provider = settings.selectedProvider || 'anthropic';
-  if (provider === 'ollama') return { local: true };
+  if (provider === 'ollama') return { local: true, provider, ollamaBaseUrl: settings.ollamaBaseUrl };
   if (provider !== 'anthropic' && provider !== 'openai') return null;
   try {
     const response = await proxyFetch(`${PROXY_URL}/learning/session`, {
@@ -75,7 +75,7 @@ async function beginReleaseSession() {
     });
     if (!response.ok) return null;
     const data = await response.json();
-    return validReleasePin(data) ? { configHash: data.configHash, releaseToken: data.releaseToken } : null;
+    return validReleasePin(data) ? { provider, configHash: data.configHash, releaseToken: data.releaseToken } : null;
   } catch (error) {
     console.warn('[Analyzer] Could not start a pinned analysis session:', error.message);
     return null;
@@ -875,14 +875,8 @@ async function trustedMessageIdentity(request, sender, { allowPopup = false } = 
   return { valid: true, kind, ...identity };
 }
 
-// Concurrent relays for the same registrable domain share one run (FIXPLAN #13b).
-// A navigating sign-up fires BOTH the orphaned original relay (e.g. on /invest)
-// and the destination re-show relay (on signup.…) at once; without this they each
-// fetch + analyze + escalate the same site in parallel — double cost, and two
-// nondeterministic fetches that can disagree on the content fingerprint (one
-// combines a supplemental notice, the other doesn't) → a needless re-analysis.
-// The second caller joins the first's in-flight promise and renders its result.
-// Also makes the 5a "Try again" button and any #5 re-show join rather than spawn.
+// Concurrent requests from the toolbar and pages on the same registrable
+// domain can still share a run. Navigation reminders never request a new one.
 const dedupeRelay = createInFlightDeduper(); // shares one run across concurrent relays per registrable domain
 // Episode id of the relay in flight per domain, so a joined relay can be
 // recorded as deduped against it (learning loop, phase 0).
@@ -895,8 +889,12 @@ function handleBackgroundMessage(request, sender, sendResponse) {
   }
 
   if (request.action === "analyzeTos") {
-    if (!hasOnlyFields(request, new Set(['action', 'text', 'pageHtml', 'pageUrl', 'episodeId']))) {
+    if (!hasOnlyFields(request, new Set(['action', 'text', 'pageHtml', 'pageUrl', 'episodeId', 'deadline']))) {
       sendResponse(invalidMessage('analyzeTos contains unsupported fields'));
+      return false;
+    }
+    if (request.deadline !== undefined && (!Number.isSafeInteger(request.deadline) || request.deadline <= 0)) {
+      sendResponse(invalidMessage('deadline must be a positive timestamp'));
       return false;
     }
     // Optional, observer mode only: the content script's own episode id so its
@@ -938,7 +936,7 @@ function handleBackgroundMessage(request, sender, sendResponse) {
         identity.domain,
         () => {
           if (episodeId) activeRelayEpisodes.set(identity.domain, episodeId);
-          return runOrchestrator(identity.url, request.text, request.pageHtml || '', { episodeId })
+          return runOrchestrator(identity.url, request.text, request.pageHtml || '', { episodeId, deadline: request.deadline })
             .finally(() => { if (activeRelayEpisodes.get(identity.domain) === episodeId) activeRelayEpisodes.delete(identity.domain); });
         },
         (key) => {
@@ -1127,11 +1125,12 @@ async function analyzeWithModel(text, source = "this page", escalate = false, re
   // /v2/analyze attaches them server-side. The model map (default vs
   // escalated) is also server-side policy now (proxy llmRelay.js), so this
   // client only communicates INTENT (the escalate flag). (Audit refactor #5)
-  const settings = await new Promise((resolve) => {
+  // A settings change during a run must not redirect the document to another provider.
+  const settings = release?.provider ? release : await new Promise((resolve) => {
     browser.storage.local.get(['selectedProvider', 'ollamaBaseUrl'], resolve);
   });
 
-  const provider = settings.selectedProvider || 'anthropic';
+  const provider = release?.provider || settings.selectedProvider || 'anthropic';
 
   console.log(`[Analyzer] Using provider: ${provider}${escalate ? ' (escalated)' : ''}${provider === 'ollama' ? '' : ' — model chosen by proxy'}`);
 
@@ -1211,13 +1210,13 @@ ${trimmedText}`;
 
   // Cloud providers go through the constrained proxy relay: the extension sends
   // only the operation and legal text. The proxy owns the system prompt, attaches
-  // the API key, and enforces model/token policy. The error strings below are matched by the orchestrator's
-  // isConfigurationMessage — keep "No ... API key set" phrasing if edited.
+  // the API key, and enforces model/token policy.
   if (provider === 'anthropic' || provider === 'openai') {
     const providerName = provider === 'anthropic' ? 'Anthropic' : 'OpenAI';
     if (release && !/^[a-f0-9]{64}$/.test(release.configHash)) return null;
     const response = await proxyFetch(`${PROXY_URL}/v2/analyze`, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         operation: "analyzer",
@@ -1232,9 +1231,8 @@ ${trimmedText}`;
     });
     const data = await response.json().catch(() => ({}));
 
-    // `status` and the provider/model/usage fields are for the episode log
-    // (learning loop, phase 0); the orchestrator keys behavior off `summary`
-    // exactly as before.
+    // Report failures explicitly so the orchestrator never submits an error
+    // message to the checker or treats it as a weak analysis.
     if (response.status === 503 && data.error === 'provider_not_configured') {
       return { summary: `⚠️ No ${providerName} API key set on the analysis server. Add ${provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY'} to the proxy's Railway environment.`, status: 'config', provider };
     }
@@ -1247,7 +1245,7 @@ ${trimmedText}`;
         : "Error: analysis rate limited — please try again in a minute.",
         status: data.error === 'daily_limit_reached' ? 'daily-limit' : 'rate-limited', provider };
     }
-    if (!response.ok || !data.text) {
+    if (!response.ok || data.error || typeof data.text !== 'string' || !data.text.trim()) {
       console.log(`[Analyzer] Relay error (${response.status}):`, JSON.stringify(data).slice(0, 500));
       return { summary: "Error: " + (data.reason || data.error?.message || data.error || "Unknown error"), status: 'error', provider };
     }
@@ -1282,6 +1280,7 @@ ${trimmedText}`;
 
     const response = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: "llama3",
@@ -1294,7 +1293,7 @@ ${trimmedText}`;
     });
 
     const data = await response.json();
-    if (data.choices && data.choices[0]) {
+    if (response.ok && !data.error && data.choices?.[0]) {
       const u = data.usage && typeof data.usage === 'object' ? data.usage : {};
       const count = (v) => (Number.isInteger(v) && v >= 0 ? v : 0);
       return {

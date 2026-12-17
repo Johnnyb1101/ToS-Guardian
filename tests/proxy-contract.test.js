@@ -239,7 +239,8 @@ const popupSender = {
   responses.push({ status: 503, body: { error: 'provider_not_configured', reason: 'No key' } });
   const unconfiguredCritic = await context.runCritic('Structured privacy analysis.', 'Original legal source text.');
   requests.shift();
-  check('Critic only skips when the provider key is actually unconfigured', unconfiguredCritic === null);
+  check('A requested Critic fails verification when the provider key is unconfigured',
+    unconfiguredCritic?.failed === true && unconfiguredCritic._reason === 'relay-error:503:provider_not_configured');
 
   responses.push({ status: 503, body: { error: 'provider_busy', reason: 'At capacity' } });
   const busyAnalyzer = await context.analyzeWithModel('Privacy policy text.', 'https://example.com/privacy');
@@ -346,6 +347,11 @@ const popupSender = {
   check('analyzeTos passes the episode id to the orchestrator', orchestratorCalls.at(-1)?.[3]?.episodeId === validEpisodeId, JSON.stringify(orchestratorCalls.at(-1)?.[3]));
   check('analyzeTos rejects a malformed episode id',
     (await sendBackground({ action: 'analyzeTos', text: 'Terms text', episodeId: 'not-hex' }, contentSender)).error === 'invalid_message');
+  const deadline = Date.now() + 1000;
+  await sendBackground({ action: 'analyzeTos', text: 'Terms text', deadline }, contentSender);
+  check('analyzeTos forwards the overlay deadline', orchestratorCalls.at(-1)?.[3]?.deadline === deadline);
+  check('analyzeTos rejects an invalid deadline',
+    (await sendBackground({ action: 'analyzeTos', text: 'Terms text', deadline: 'later' }, contentSender)).error === 'invalid_message');
 
   const triggerData = { source: 'click', branch: 'password-field', controlTag: 'button', authForm: true, passwordField: true, knownDomain: false, frame: false };
   delete storageData.tosGuardianObserver;

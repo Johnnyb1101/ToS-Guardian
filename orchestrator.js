@@ -1,7 +1,7 @@
 // --- ORCHESTRATOR AGENT ---
 // Coordinates the full agent relay:
 // Memory → Fetcher → Link Follower → Analyzer → Evaluator → UI
-// On any agent failure: retry once, then fall back gracefully
+// Only free lookups may be retried. A lost analysis reply may already have been billed.
 
 // --- TEST/DEBUG HOOK (no-op in normal use) ---
 // When `tosGuardianDebug` is true in chrome.storage.local, the manual dev test
@@ -44,10 +44,11 @@ function usageForEpisode(usage) {
 // providers that only return a summary.
 function analyzeStatusFor(result) {
   if (!result) return 'error';
-  if (typeof result.status === 'string') return result.status;
-  if (!result.summary) return 'empty';
+  if (result.status && result.status !== 'ok') return result.status;
+  if (typeof result.summary !== 'string' || !result.summary.trim()) return 'empty';
   if (isConfigurationMessage(result.summary)) return 'config';
-  if (/^Error:/.test(result.summary)) return 'error';
+  if (/^\s*Error:/i.test(result.summary)) return 'error';
+  if (result.stopReason && !['stop', 'end_turn'].includes(result.stopReason)) return 'error';
   return 'ok';
 }
 
@@ -329,8 +330,8 @@ const buildCacheContext = (providerTag, analysisSource) => ({
 });
 
 function criticProvenanceFor(analysis) {
-  if (!analysis?.providerTag) return null;
-  const pin = { configHash: analysis.configHash, releaseToken: analysis.releaseToken };
+  if (!analysis.providerTag) return releaseSession.local ? releaseSession : null;
+  const pin = { provider: releaseSession.provider, configHash: analysis.configHash, releaseToken: analysis.releaseToken };
   // A page without a shared-cache key still needs its signed Critic check.
   if (!domain) return pin;
   return {
@@ -347,73 +348,77 @@ const unreadableDocs = [
   ...new Set((fetched?.unreadablePdfUrls || []).map(upgradeInsecureUrl))
 ].filter(url => validateLinkFollowerUrl(url));
 
-  // --- STEP 4: ANALYZER AGENT ---
-  let result = null;
-  let analyzerAttempts = 0;
-  result = await runWithRetry(() => { analyzerAttempts++; return analyzeWithModel(enrichedText, source, false, releaseSession); }, "[Analyzer]");
-  logStage("analyzer");
-
-  if (result && result.summary) {
-    result.providerAnalysis = result.providerAnalysis || result.summary;
-    if (typeof result.analysisReceipt === 'string') communityReceipt = result.analysisReceipt;
-    console.log(`[Orchestrator] Raw Analyzer output (${result.summary.length} chars):`, result.summary.slice(0, 300));
-    result.summary = stripInjectionWarning(normalizeAnalysisHeaders(result.summary));
-    if (isConfigurationMessage(result.summary)) {
-      console.log("[Orchestrator] Configuration message returned — skipping critic/evaluator/escalation");
-      await writeDebugResult({
-        domain, url: pageUrl, score: null, label: 'Configuration',
-        warning: result.summary, issues: ['configuration required'],
-        optOutLinks: displayOptOutLinks, cached: false
-      });
-      rec.record('analyze', analyzeFactsFor(result, enrichedText, false, analyzerAttempts > 1));
-      rec.record('verdict', { risk: 'Unknown', label: 'Configuration', score: 0, retrievalFailure: false, cached: false, optOutLinks: displayOptOutLinks.length, unreadableDocs: unreadableDocs.length });
-      finishEpisode('Configuration');
-      return { summary: result.summary };
+  // A missing reply leaves the outcome uncertain. Never resubmit that stage
+  // or spend on a subsequent stage with an invalid input.
+  // A delayed service worker must not restart the overlay's two-minute clock.
+  const deadline = Math.min(options?.deadline ?? Infinity, relayStartedAt + 120000);
+  const deadlinePassed = () => liveRun && Date.now() >= deadline;
+  async function analyzeOnce(escalate, session) {
+    if (deadlinePassed()) return null;
+    let analysis;
+    try {
+      analysis = await analyzeWithModel(enrichedText, source, escalate, session);
+    } catch (error) {
+      console.warn('[Analyzer] Request failed:', error.message);
+      return null;
     }
-  } else {
-    console.warn('[Orchestrator] Analyzer returned:', JSON.stringify(result).slice(0, 300));
+    if (analyzeStatusFor(analysis) !== 'ok') return analysis;
+    analysis.providerAnalysis = analysis.providerAnalysis || analysis.summary;
+    analysis.summary = stripInjectionWarning(normalizeAnalysisHeaders(analysis.summary));
+    const sections = parseSections(analysis.summary);
+    if (!Object.values(sections).some(Boolean) ||
+        (!releaseSession.local && SECTION_HEADERS.some(header => !sections[header]))) {
+      analysis.status = 'error';
+    }
+    return analysis;
   }
-  rec.record('analyze', analyzeFactsFor(result, enrichedText, false, analyzerAttempts > 1));
+
+  async function checkOnce(analysis, provenance) {
+    if (deadlinePassed()) return { failed: true, _reason: 'deadline' };
+    const verdict = await runCritic(analysis.summary, analysis.analysisSource || enrichedText, provenance);
+    // Offline runs can deliberately disable the checker. A requested cloud
+    // check must return a verdict even if this page has no shared cache key.
+    if (!verdict && liveRun && !releaseSession.local) {
+      return { failed: true, _reason: 'missing-verdict' };
+    }
+    return verdict;
+  }
+
+  // --- STEP 4: ANALYZER AGENT ---
+  let result = await analyzeOnce(false, releaseSession);
+  logStage("analyzer");
+  const analysisFacts = analyzeFactsFor(result, enrichedText, false, false);
+  rec.record('analyze', analysisFacts);
+  if (analysisFacts.status !== 'ok') {
+    const configuration = analysisFacts.status === 'config';
+    const label = configuration ? 'Configuration' : 'Error';
+    const summary = ['config', 'busy', 'daily-limit', 'rate-limited'].includes(analysisFacts.status)
+      ? result.summary : 'TOS Guardian was unable to analyze this document. Please try again.';
+    await writeDebugResult({
+      domain, url: pageUrl, score: null, label, warning: summary,
+      issues: [configuration ? 'configuration required' : 'analyzer failed'],
+      optOutLinks: displayOptOutLinks, cached: false
+    });
+    rec.record('verdict', { risk: 'Unknown', label, score: 0, retrievalFailure: false, cached: false, optOutLinks: displayOptOutLinks.length, unreadableDocs: unreadableDocs.length });
+    finishEpisode(label);
+    return { summary };
+  }
+  if (typeof result.analysisReceipt === 'string') communityReceipt = result.analysisReceipt;
 
   // --- STEP 4.5: CRITIC/JUDGE AGENT ---
-  let criticVerdict = null;
-  let criticFailed = false;
-  let cacheWriteReceipt = null;
   const criticProvenance = criticProvenanceFor(result);
+  const criticResult = await checkOnce(result, criticProvenance);
+  const criticFailed = !!criticResult?.failed;
+  let criticVerdict = criticFailed ? null : criticResult;
+  let cacheWriteReceipt = criticVerdict?._writeReceipt || null;
   let activeCacheContext = criticProvenance?.cacheContext;
-  if (result) {
-    const criticResult = await runCritic(
-      result.summary,
-      result.analysisSource || enrichedText,
-      criticProvenance
-    );
-    if (criticResult && criticResult.failed) {
-      // The critic was attempted but couldn't return a verdict — the quality gate did
-      // not actually run. Fail-safe: don't feed a sentinel to the evaluator, and cap
-      // confidence below so this can never be presented as a verified Strong.
-      criticFailed = true;
-      console.warn(`[Orchestrator] Critic could not verify the analysis — capping confidence (fail-safe)`);
-    } else if (criticResult) {
-      criticVerdict = criticResult;
-      cacheWriteReceipt = criticResult._writeReceipt || null;
-      console.log(`[Orchestrator] Critic verdict received — concern-flags: ${criticVerdict.flags?.length || 0}`);
-    } else {
-      console.log(`[Orchestrator] Critic not run (not configured) — continuing without`);
-    }
-    {
-      const facts = criticFactsFor(criticResult);
-      rec.record('critic', facts.data, facts.local);
-    }
-  }
+  const criticFacts = criticFactsFor(criticResult);
+  rec.record('critic', criticFacts.data, criticFacts.local);
   logStage("critic");
 
   // --- STEP 5: EVALUATOR AGENT + ESCALATION ---
-  const rawEvaluation = evaluateAnalysis(result ? result.summary : null, criticVerdict);
-
-  let evaluation = capForUnverifiedCritic(validateEvaluation(rawEvaluation), criticFailed);
-  const criticCapApplied = criticFailed && !!rawEvaluation && rawEvaluation.label === 'Strong';
-
-  console.log(`[Orchestrator] Evaluator — Label: ${evaluation.label}, Score: ${evaluation.score}`);
+  let evaluation = validateEvaluation(evaluateAnalysis(result.summary, criticVerdict));
+  const criticCapApplied = criticFailed && evaluation.label === 'Strong';
 
   // --- STEP 5b: THIN-SOURCE HONESTY GATE (FIXPLAN #7) ---
   // If the SOURCE we analyzed isn't a credible legal document (e.g. the real policy was
@@ -421,7 +426,7 @@ const unreadableDocs = [
   // trusted no matter how confident the summary reads. Cap it to Failed with an honest
   // warning and DON'T escalate — a stronger model can't fix bad source text.
   let thinSourceCapApplied = false;
-  if (result && evaluation.label !== 'Failed' && textToAnalyze && !looksLikeLegalDocument(textToAnalyze)) {
+  if (evaluation.label !== 'Failed' && textToAnalyze && !looksLikeLegalDocument(textToAnalyze)) {
     console.log("[Orchestrator] Source is not a credible legal document — capping confidence (thin/unreadable source, no escalation)");
     thinSourceCapApplied = true;
     evaluation = validateEvaluation({
@@ -434,10 +439,12 @@ const unreadableDocs = [
       criticVerdict: evaluation.criticVerdict || criticVerdict || null
     });
   }
+  evaluation = capForUnverifiedCritic(evaluation, criticFailed);
+  console.log(`[Orchestrator] Evaluator — Label: ${evaluation.label}, Score: ${evaluation.score}`);
   rec.record('evaluate', {
     score: Number.isInteger(evaluation.score) ? evaluation.score : Math.round(evaluation.score),
     label: evaluation.label,
-    issues: (Array.isArray(evaluation.issues) ? evaluation.issues : (rawEvaluation && Array.isArray(rawEvaluation.issues) ? rawEvaluation.issues : []))
+    issues: (Array.isArray(evaluation.issues) ? evaluation.issues : [])
       .slice(0, 40).map(i => String(i).slice(0, 200)),
     contradictions: Array.isArray(evaluation.contradictions) ? evaluation.contradictions.length : 0,
     thinSourceCap: thinSourceCapApplied,
@@ -447,7 +454,7 @@ const unreadableDocs = [
 
   // --- ESCALATION (ESCALATION-002, ESCALATION-003, ESCALATION-006) ---
   let escalatedAccepted = false;
-  if (evaluation.escalate) {
+  if (evaluation.escalate && !deadlinePassed()) {
     const capKey = 'opusEscalationData';
     const capData = await browser.storage.local.get(capKey);
     const stored = capData[capKey] || { count: 0, resetAt: 0 };
@@ -464,33 +471,19 @@ const unreadableDocs = [
 
     if (shouldEscalate) {
       console.log(`[Orchestrator] Escalating to Opus — first-pass score: ${evaluation.score}, count: ${escalationCount + 1}/${CAP} (resets ${new Date(stored.resetAt).toLocaleTimeString()})`);
-      let escalatedAttempts = 0;
-      const escalatedResult = await runWithRetry(
-        () => { escalatedAttempts++; return analyzeWithModel(enrichedText, source, true,
-          result?.configHash && result?.releaseToken
-            ? { configHash: result.configHash, releaseToken: result.releaseToken }
-            : releaseSession); },
-        "[Analyzer-Opus]"
-      );
+      // Reserve the local allowance before dispatch. A lost reply still counts.
+      stored.count = escalationCount + 1;
+      await browser.storage.local.set({ [capKey]: stored });
+      const escalationSession = result.configHash && result.releaseToken
+        ? { provider: releaseSession.provider, configHash: result.configHash, releaseToken: result.releaseToken }
+        : releaseSession;
+      const escalatedResult = await analyzeOnce(true, escalationSession);
+      const usable = analyzeStatusFor(escalatedResult) === 'ok';
+      const escalatedProvenance = usable ? criticProvenanceFor(escalatedResult) : null;
+      const escalatedCritic = usable ? await checkOnce(escalatedResult, escalatedProvenance) : null;
 
-      if (escalatedResult) {
-        if (escalatedResult.summary) {
-          escalatedResult.providerAnalysis = escalatedResult.providerAnalysis || escalatedResult.summary;
-          escalatedResult.summary = stripInjectionWarning(normalizeAnalysisHeaders(escalatedResult.summary));
-        }
-        // Re-run Critic on escalated result
-        const escalatedProvenance = criticProvenanceFor(escalatedResult);
-        const escalatedCriticResult = await runCritic(
-          escalatedResult.summary,
-          escalatedResult.analysisSource || enrichedText,
-          escalatedProvenance
-        );
-        const escalatedCriticFailed = !!(escalatedCriticResult && escalatedCriticResult.failed);
-        const escalatedCritic = escalatedCriticFailed ? null : escalatedCriticResult;
-        const escalatedEvaluation = capForUnverifiedCritic(
-          validateEvaluation(evaluateAnalysis(escalatedResult.summary, escalatedCritic)),
-          escalatedCriticFailed
-        );
+      if (usable && !escalatedCritic?.failed) {
+        const escalatedEvaluation = validateEvaluation(evaluateAnalysis(escalatedResult.summary, escalatedCritic));
         console.log(`[Orchestrator] Opus score: ${escalatedEvaluation.score} | Label: ${escalatedEvaluation.label}`);
 
         // FIXPLAN #2b — escalation is a QUALITY GATE, not a score-maximizer. The
@@ -508,7 +501,7 @@ const unreadableDocs = [
           result = escalatedResult;
           evaluation = escalatedEvaluation;
           criticVerdict = escalatedCritic;
-          cacheWriteReceipt = escalatedCriticResult?._writeReceipt || null;
+          cacheWriteReceipt = escalatedCritic?._writeReceipt || null;
           activeCacheContext = escalatedProvenance?.cacheContext;
           escalatedAccepted = true;
           escalationReason = 'higher-score';
@@ -517,7 +510,7 @@ const unreadableDocs = [
           result = escalatedResult;
           evaluation = escalatedEvaluation;
           criticVerdict = escalatedCritic;
-          cacheWriteReceipt = escalatedCriticResult?._writeReceipt || null;
+          cacheWriteReceipt = escalatedCritic?._writeReceipt || null;
           activeCacheContext = escalatedProvenance?.cacheContext;
           escalatedAccepted = true;
           escalationReason = 'conservative-grounding';
@@ -526,27 +519,25 @@ const unreadableDocs = [
           console.log(`[Orchestrator] Opus result not better — keeping first-pass result`);
         }
         {
-          const facts = analyzeFactsFor(escalatedResult, enrichedText, true, escalatedAttempts > 1);
+          const facts = analyzeFactsFor(escalatedResult, enrichedText, true, false);
           rec.record('escalate', {
             attempted: true, capReached: false,
             model: facts.model, stopReason: facts.stopReason, usage: facts.usage, status: facts.status,
             score: Number.isInteger(escalatedEvaluation.score) ? escalatedEvaluation.score : Math.round(escalatedEvaluation.score),
             label: escalatedEvaluation.label,
             accepted: escalatedAccepted, reason: escalationReason,
-            criticRan: !!escalatedCriticResult, criticFailed: escalatedCriticFailed,
+            criticRan: !!escalatedCritic, criticFailed: false,
             criticConcerns: coreCriticConcernCount(escalatedCritic)
           });
         }
-
-        stored.count = escalationCount + 1;
-        await browser.storage.local.set({ [capKey]: stored });
-        // The Supabase write happens once, in Step 6 below, after the trusted
-        // verdict badge is composed. Writing here too would race that write
-        // (both fire-and-forget on the same domain) and persist a pre-badge
-        // duplicate tagged 'anthropic-escalated' even when the Haiku result
-        // was kept.
       } else {
-        rec.record('escalate', { attempted: true, capReached: false, status: 'error', accepted: false, reason: 'failed' });
+        // Never let an unchecked replacement displace the checked first answer.
+        evaluation = {
+          ...evaluation, passed: false, escalate: false,
+          warning: ['The additional review could not be completed. Showing the first analysis.', evaluation.warning].filter(Boolean).join(' ')
+        };
+        rec.record('escalate', { attempted: true, capReached: false, status: 'error', accepted: false, reason: 'failed',
+          criticRan: !!escalatedCritic, criticFailed: !!escalatedCritic?.failed });
       }
     } else {
       console.log(`[Orchestrator] Opus cap reached (${escalationCount}/${CAP}) — using first-pass result. Resets ${new Date(stored.resetAt).toLocaleTimeString()}`);
@@ -571,7 +562,7 @@ const unreadableDocs = [
       genuineRetrievalFailure = true;
       trustedRisk = 'Unknown';
       trustedBottomLine = "We couldn't reliably read this document. Open it yourself before agreeing.";
-    } else if (evaluation.label === 'Failed') {
+    } else if (criticFailed || evaluation.label === 'Failed') {
       // We read it, but the analysis couldn't be verified as reliable. Don't show a
       // reassuring risk — but don't falsely claim we couldn't read it either.
       trustedRisk = 'Unknown';
@@ -607,18 +598,6 @@ const unreadableDocs = [
     result.summary += `\n${contentFingerprintStamp(textToAnalyze)}`;
   }
 
-  if (!result) {
-    console.error("[Orchestrator] Analyzer failed after retry — returning fallback");
-    const fallbackSummary = "TOS Guardian was unable to analyze this document. Please try again.";
-    await writeDebugResult({
-      domain, url: pageUrl, score: null, label: 'Error',
-      warning: fallbackSummary, issues: ['analyzer failed after retry'],
-      optOutLinks: displayOptOutLinks, cached: false
-    });
-    rec.record('verdict', { risk: 'Unknown', label: 'Error', score: 0, retrievalFailure: false, cached: false, optOutLinks: displayOptOutLinks.length, unreadableDocs: unreadableDocs.length });
-    finishEpisode('Error');
-    return { summary: fallbackSummary };
-  }
 
   rec.record('verdict', {
     risk: trustedRisk,
@@ -659,23 +638,19 @@ const unreadableDocs = [
   return { summary: result.summary, optOutLinks: displayOptOutLinks, unreadableDocs };
 }
 
-// FAIL-SAFE for an unverified analysis: when the critic was ATTEMPTED but couldn't
-// return a verdict, the quality gate didn't actually run — so the result must never
-// be presented as a verified Strong. Cap it to Adequate with an honest "couldn't
-// fully verify" note. It still passes/caches (the content may well be fine), but
-// confidence is never overstated on an unchecked analysis. Only Strong is capped;
-// Adequate/Failed already carry appropriately hedged framing.
+// Surface a failed check even when the original score was already low. Keep
+// any source warning in the same banner and never cache or escalate this answer.
 function capForUnverifiedCritic(evaluation, criticFailed) {
-  if (!criticFailed || !evaluation || evaluation.label !== 'Strong') return evaluation;
-  return validateEvaluation({
+  if (!criticFailed || !evaluation) return evaluation;
+  return {
+    ...evaluation,
     score: Math.min(evaluation.score, 90),
-    label: 'Adequate',
-    warning: '⚠️ We could not fully verify this analysis with our quality checker, so confidence is capped. Treat it as a starting point and review the source documents before relying on it.',
-    passed: true,
+    label: evaluation.label === 'Strong' ? 'Adequate' : evaluation.label,
+    warning: ['⚠️ We could not fully verify this analysis with our quality checker. Review the source documents before relying on it.', evaluation.warning].filter(Boolean).join(' '),
+    passed: false,
     escalate: false,
-    contradictions: Array.isArray(evaluation.contradictions) ? evaluation.contradictions : [],
     criticVerdict: null
-  });
+  };
 }
 
 function isConfigurationMessage(summary) {
@@ -695,7 +670,7 @@ function validateEvaluation(rawEvaluation) {
     label: 'Failed',
     warning: '⚠️ Evaluator returned an unexpected result. Analysis could not be verified.',
     passed: false,
-    escalate: true
+    escalate: false
   };
 }
 
@@ -723,7 +698,7 @@ function verificationSliceOf(sanitizedText) {
   return (privacyStart > -1 ? text.slice(privacyStart) : text).slice(0, 10000);
 }
 
-// Retry wrapper — attempts once, retries once on failure, then returns null
+// For free document retrieval only. Paid stages must never use this wrapper.
 async function runWithRetry(fn, label) {
   try {
     const result = await fn();

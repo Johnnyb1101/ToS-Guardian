@@ -287,6 +287,10 @@ async function runTest(fn) {
       summary: failedSummary(escalate ? 'Escalated' : 'First pass'),
       providerTag: 'anthropic', configHash: 'a'.repeat(64), releaseToken: 'analysis-token'
     });
+    spies.runCritic.impl = async () => ({
+      dataCollection: 'skipped', dataSelling: 'skipped', optOutRights: 'skipped',
+      howToOptOut: 'skipped', autoRenewal: 'skipped', dataDeletion: 'skipped', flags: []
+    });
     const result = await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
     const escalation = spies.analyzeWithModel.calls.find(args => args[2] === true);
     mustEqual('analyzeWithModel', 'escalation uses first Analyzer release token', 'analysis-token', escalation[3].releaseToken);
@@ -706,6 +710,87 @@ ${strongSummary('clean source')}`
       got.summary.includes('could not fully verify'));
   });
 
+  // A failed check must stop additional work even when the evaluator would
+  // escalate a weak answer or save a plausible one.
+  const cloudSession = { provider: 'openai', configHash: 'b'.repeat(64), releaseToken: 'first' };
+  for (const label of ['Strong', 'Adequate', 'Failed']) {
+    await runTest(async () => {
+      spies.beginReleaseSession.impl = async () => cloudSession;
+      spies.runCritic.impl = async () => label === 'Adequate' ? null : { failed: true };
+      context.evaluateAnalysis = () => ({
+        label, score: label === 'Strong' ? 100 : 70,
+        passed: label !== 'Failed', escalate: label !== 'Strong', contradictions: []
+      });
+      const got = await context.runOrchestrator('https://chase.com/signup', '', '');
+      const html = context.formatSummary(got.summary);
+      mustTrue('formatSummary', `${label} without verification warns the reader`, true,
+        html.includes('could not fully verify') && html.includes('tg-eval-warning') &&
+        html.includes('tg-confidence-note') && !html.includes('Analysis confidence: Strong'));
+      mustEqual('analyzeWithModel', `${label} without verification stops`, 1, spies.analyzeWithModel.calls.length);
+      mustEqual('saveAnalysis', `${label} without verification is never cached`, 0, spies.saveAnalysis.calls.length);
+    });
+  }
+
+  for (const [name, response] of Object.entries({
+    lost: async () => { throw new Error('reply lost'); },
+    empty: async () => ({ summary: '  ' }),
+    malformed: async () => ({ summary: {} }),
+    partial: async () => ({ summary: '📥 WHAT THEY COLLECT\nEmail' }),
+    truncated: async () => ({ summary: strongSummary(), stopReason: 'length' }),
+    error: async () => ({ summary: 'Error: unavailable', status: 'ok' }),
+    denied: async () => ({ summary: strongSummary(), status: 'error' }),
+    limited: async () => ({ summary: 'Daily limit reached', status: 'daily-limit' })
+  })) {
+    await runTest(async () => {
+      spies.beginReleaseSession.impl = async () => cloudSession;
+      spies.analyzeWithModel.impl = response;
+      const got = await context.runOrchestrator('https://chase.com/signup', '', '');
+      mustDeep('runOrchestrator', `${name} Analyzer response ends the run`, [1, 0, 0, false],
+        [spies.analyzeWithModel.calls.length, spies.runCritic.calls.length, spies.saveAnalysis.calls.length,
+          got.summary.includes('Analysis confidence')]);
+    });
+  }
+
+  for (const fault of ['lost analyzer', 'denied analyzer', 'failed critic', 'missing critic']) {
+    await runTest(async () => {
+      spies.beginReleaseSession.impl = async () => cloudSession;
+      spies.analyzeWithModel.impl = async (_text, _source, escalate) => {
+        if (escalate && fault === 'lost analyzer') throw new Error('reply lost');
+        if (escalate && fault === 'denied analyzer') return { status: 'error', summary: 'Error: access denied' };
+        return {
+          summary: escalate ? strongSummary('unchecked answer') : failedSummary('original answer'),
+          providerTag: 'openai', configHash: cloudSession.configHash, releaseToken: escalate ? 'second' : 'rotated'
+        };
+      };
+      spies.runCritic.impl = async summary => summary.includes('original answer')
+        ? { dataSelling: 'unsupported' } : fault === 'missing critic' ? null : { failed: true };
+      const got = await context.runOrchestrator('https://chase.com/signup', '', '');
+      mustTrue('runOrchestrator', `escalation with ${fault} retains the checked result`, true,
+        got.summary.includes('original answer') && !got.summary.includes('unchecked answer') &&
+        context.formatSummary(got.summary).includes('additional review could not be completed'));
+      mustDeep('runOrchestrator', `escalation with ${fault} has no replay or cache`,
+        [2, fault.endsWith('analyzer') ? 1 : 2, 0, 1],
+        [spies.analyzeWithModel.calls.length, spies.runCritic.calls.length, spies.saveAnalysis.calls.length,
+          storageData.opusEscalationData.count]);
+      mustTrue('runOrchestrator', `escalation with ${fault} preserves the session provider`, true,
+        spies.analyzeWithModel.calls.every(args => args[3].provider === 'openai') &&
+        spies.runCritic.calls.every(args => args[2].provider === 'openai'));
+    });
+  }
+
+  await runTest(async () => {
+    const deadline = mockNow + 250;
+    spies.analyzeWithModel.impl = async () => {
+      mockNow = deadline;
+      return { summary: failedSummary('late') };
+    };
+    await context.runOrchestrator('https://chase.com/signup', '', '', { deadline });
+    mustDeep('runOrchestrator', 'late result cannot start the checker or escalation', [1, 0, 0],
+      [spies.analyzeWithModel.calls.length, spies.runCritic.calls.length, spies.saveAnalysis.calls.length]);
+    await context.runOrchestrator('https://chase.com/signup', '', '', { deadline });
+    mustEqual('runOrchestrator', 'a delayed worker honors the expired overlay deadline', 1, spies.analyzeWithModel.calls.length);
+  });
+
   // A critic that was NOT run (null — not configured) does NOT cap: a clean Strong
   // stays Strong, so the fail-safe only triggers on a genuine failure, not absence.
   await runTest(async () => {
@@ -737,11 +822,11 @@ ${strongSummary('clean source')}`
     mustTrue('runOrchestrator', 'passes optOutLinks through', true, got.optOutLinks.includes('https://chase.com/privacy-choices'));
   });
 
-  // Analyzer failure after retry should resolve to a fallback summary instead of throwing.
+  // A missing Analyzer result resolves to a fallback summary without replaying the request.
   await runTest(async () => {
     spies.analyzeWithModel.impl = async () => null;
     const got = await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
-    mustEqual('runOrchestrator', 'analyzer null retry fallback', 'TOS Guardian was unable to analyze this document. Please try again.', got.summary);
+    mustEqual('runOrchestrator', 'analyzer null fallback', 'TOS Guardian was unable to analyze this document. Please try again.', got.summary);
   });
 
   // Debug capture should record configuration outcomes instead of silently omitting them.
@@ -761,7 +846,8 @@ ${strongSummary('clean source')}`
     await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
     const latest = storageData.tosGuardianLastResult;
     mustEqual('writeDebugResult', 'records analyzer error label', 'Error', latest?.label);
-    mustDeep('writeDebugResult', 'records analyzer error issue', ['analyzer failed after retry'], latest?.issues);
+    mustDeep('writeDebugResult', 'records analyzer error issue', ['analyzer failed'], latest?.issues);
+    mustEqual('analyzeWithModel', 'missing reply stops after one attempt', 1, spies.analyzeWithModel.calls.length);
   });
 
   // With debug capture off, terminal outcomes must not write recorder data.

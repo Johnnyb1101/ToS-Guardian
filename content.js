@@ -5,9 +5,8 @@ const isFrame = window.top !== window;
 // MV3 service-worker resilience (FIXPLAN #5b): a sleeping or mid-shutdown SW can
 // drop the first message after idle, which surfaces as runtime.lastError ("Could
 // not establish connection / receiving end does not exist"). Re-sending wakes it.
-// We retry ONLY on a delivery error — never on a slow-but-delivered response — so
-// an in-flight analysis is never duplicated; the caller's own deadline bounds the
-// total wait. The final outcome (response, error-or-null) is handed to `callback`.
+// Free lookups can retry runtime.lastError. It can also mean a reply was lost
+// after work completed, so paid analysis must use a single attempt.
 function sendMessageWithRetry(message, callback, { attempts = 3, delay = 350 } = {}) {
   const attempt = (remaining) => {
     // The extension context can be gone — the extension was reloaded/updated while
@@ -289,12 +288,7 @@ function findAgreeControl(el, composedPath = null) {
   return null;
 }
 
-function showGuardianOverlay(event, sourceButton = null) {
-  const clickedButton = sourceButton || event.currentTarget || event.target;
-
-  const existingOverlay = document.getElementById("tos-guardian-overlay");
-  if (existingOverlay) existingOverlay.remove();
-
+function showGuardianOverlay(clickedButton) {
   const overlay = document.createElement("div");
   overlay.id = "tos-guardian-overlay";
   overlay.style.cssText = `
@@ -353,8 +347,6 @@ function showGuardianOverlay(event, sourceButton = null) {
       #tg-proceed:hover { background:#1414cc; }
       #tg-leave { flex:1 1 0; min-width:0; height:40px; padding:0 10px; background:#9ca3af; color:#fff; border:none; border-radius:8px; font-size:13px; font-weight:500; cursor:pointer; }
       #tg-leave:hover { background:#6b7280; }
-      .tg-retry-btn { flex:1 1 100%; height:40px; padding:0 10px; background:#1a1aff; color:#fff; border:none; border-radius:8px; font-size:13px; font-weight:500; cursor:pointer; }
-      .tg-retry-btn:hover { background:#1414cc; }
       .tg-community { flex:1 1 100%; padding:10px 12px; margin-bottom:6px; background:#f4f6fb; border:1px solid #d9deea; border-radius:8px; font-size:12px; line-height:1.4; color:#333; }
       .tg-community-actions { display:flex; gap:8px; margin-top:8px; }
       .tg-community-btn { height:30px; padding:0 12px; border:1px solid #c9cfdd; border-radius:6px; background:#fff; color:#333; font-size:12px; cursor:pointer; }
@@ -377,13 +369,14 @@ function showGuardianOverlay(event, sourceButton = null) {
         </div>
       </div>
       <div id="tg-card-footer">
-        <button id="tg-proceed">Accept Risk and Continue</button>
+        ${clickedButton ? '<button id="tg-proceed">Accept Risk and Continue</button>' : ""}
         <button id="tg-leave">Go Back Safely</button>
       </div>
     </div>
   `;
 
   document.body.appendChild(overlay);
+  activeOverlay = overlay;
 
   const revealActions = () => {
     overlayRoot.getElementById("tg-card-footer")?.classList.add("tg-ready");
@@ -393,15 +386,13 @@ function showGuardianOverlay(event, sourceButton = null) {
     e.stopPropagation();
   }, { passive: true });
 
-  overlayRoot.getElementById("tg-proceed").addEventListener("click", () => {
+  overlayRoot.getElementById("tg-proceed")?.addEventListener("click", () => {
     reportObserverEvent("render", { shown: true }, { userAction: "accept" });
-    interceptActive = false;
     acknowledgedDomains.add(currentDomainKey());
-    clearPendingOverlay();
-    overlay.remove();
+    closeOverlay();
     sendMessageWithRetry({ action: "acknowledge" }, () => {});
     setTimeout(() => {
-      if (!clickedButton || !clickedButton.isConnected) return;
+      if (!clickedButton.isConnected) return;
       if (clickedButton instanceof HTMLFormElement) {
         if (typeof clickedButton.requestSubmit === "function") clickedButton.requestSubmit();
         else clickedButton.submit();
@@ -422,22 +413,10 @@ function showGuardianOverlay(event, sourceButton = null) {
 
   overlayRoot.getElementById("tg-leave").addEventListener("click", () => {
     reportObserverEvent("render", { shown: true }, { userAction: "back" });
-    interceptActive = false;
-    clearPendingOverlay();
-    overlay.remove();
+    closeOverlay();
   });
 
-  // Page text is captured once (the overlay lives in a closed shadow DOM, so it
-  // doesn't leak into document.body.innerText) and reused if the user retries.
-  const fullText = document.body.innerText;
-
-  // Relay lifecycle (FIXPLAN #5a): a relay that never responds — a sleeping MV3
-  // service worker, a dropped message, or a candidate fetch that hangs — used to
-  // leave the overlay stuck on "still analyzing" forever (the old 45s timer only
-  // re-worded the message, it never resolved). Now there are two timers: a SOFT
-  // notice at 45s ("still working, some sites take longer") and a HARD deadline at
-  // 120s that resolves the overlay to an honest "couldn't finish" state with a
-  // Try-again button, so the user is never stranded.
+  // A slow relay gets a notice before the overlay stops waiting.
   const SOFT_NOTICE_MS = 45000;
   const HARD_DEADLINE_MS = 120000;
 
@@ -452,113 +431,98 @@ function showGuardianOverlay(event, sourceButton = null) {
     hardDeadlineTimer = null;
   };
 
-  // Resolve the overlay into an honest error state with a retry affordance.
-  const showAnalysisError = (message, errorKind = "timeout") => {
+  function closeOverlay() {
     analysisResponded = true;
     clearAnalysisTimers();
-    const summaryEl = overlayRoot.getElementById("tg-summary");
-    if (!summaryEl) return;
+    if (activeOverlay === overlay) activeOverlay = null;
+    if (clickedButton) clearPendingOverlay();
+    overlay.remove();
+  }
+
+  const summaryEl = overlayRoot.getElementById("tg-summary");
+  const showAnalysisError = (message, errorKind) => {
+    analysisResponded = true;
+    clearAnalysisTimers();
     summaryEl.innerHTML = formatSummary(message, []);
-    reportRender(overlayRoot, errorKind, true);
-    // Put "Try again" in the FOOTER, not the scrollable summary — appended to the
-    // summary it floated at the bottom-left and could sit half-off the card. The
-    // footer's flex-wrap gives it the full first row above Accept / Go Back.
-    const footer = overlayRoot.getElementById("tg-card-footer");
-    if (footer && !footer.querySelector(".tg-retry-btn")) {
-      const retryBtn = document.createElement("button");
-      retryBtn.className = "tg-retry-btn";
-      retryBtn.textContent = "Try again";
-      retryBtn.addEventListener("click", () => requestAnalysis());
-      footer.insertBefore(retryBtn, footer.firstChild);
-    }
-    // Reveal the footer so "Try again" / "Go Back Safely" are available on failure.
+    reportRender(overlayRoot, errorKind);
     revealActions();
   };
 
-  function requestAnalysis() {
-    analysisResponded = false;
-    clearAnalysisTimers();
-    // Clear a stale "Try again" from a previous failed attempt so it doesn't linger
-    // in the footer once this attempt succeeds.
-    overlayRoot.getElementById("tg-card-footer")?.querySelector(".tg-retry-btn")?.remove();
-    const loadingEl = overlayRoot.getElementById("tg-summary");
-    if (loadingEl) {
-      loadingEl.innerHTML =
-        '<div id="tg-summary-loading"><div id="tg-spinner"></div>Analyzing this agreement - reading the fine print...</div>';
-    }
-
-    softNoticeTimer = setTimeout(() => {
-      if (analysisResponded) return;
-      const summaryEl = overlayRoot.getElementById("tg-summary");
-      if (summaryEl) {
-        summaryEl.innerHTML = formatSummary(
-          "TOS Guardian is still analyzing this agreement. Some sites take longer because legal pages and opt-out links have to be fetched and checked.",
-          []
-        );
-      }
-    }, SOFT_NOTICE_MS);
-
-    hardDeadlineTimer = setTimeout(() => {
-      if (analysisResponded) return;
-      showAnalysisError(
-        "TOS Guardian couldn't finish analyzing this agreement in time. This sometimes happens when the background service worker goes to sleep or a legal page is slow to load. Try again, or go back and read the terms yourself before agreeing."
-      );
-    }, HARD_DEADLINE_MS);
-
-    // attempts:2 — retry only the cold-start drop (the orchestrator never ran), not
-    // a slow-but-running analysis; the 120s hard deadline bounds total time.
-    sendMessageWithRetry(
-      {
-        action: "analyzeTos",
-        text: boundMessageField(fullText, MAX_BACKGROUND_TEXT_CHARS),
-        pageHtml: boundMessageField(document.documentElement.innerHTML, MAX_BACKGROUND_HTML_CHARS),
-        // Observer mode only: the same id as this page's trigger fact.
-        ...(observerEnabled && currentTrigger ? { episodeId: currentTrigger.episodeId } : {})
-      },
-      (result, err) => {
-        if (analysisResponded) return;
-        analysisResponded = true;
-        clearAnalysisTimers();
-        const summaryEl = overlayRoot.getElementById("tg-summary");
-        if (!summaryEl) return;
-        if (err) {
-          showAnalysisError(
-            "TOS Guardian could not reach the background service worker. Reload the extension and try again.",
-            "channel"
-          );
-          return;
-        }
-        summaryEl.innerHTML = formatSummary(
-          result?.summary || "Could not analyze this page.",
-          result?.optOutLinks || [],
-          result?.unreadableDocs || []
-        );
-        // Wire each section's "Show more" expander (per-section progressive
-        // disclosure): only the main point shows until the reader expands a section.
-        overlayRoot.querySelectorAll(".tg-more-toggle").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const panel = overlayRoot.getElementById(btn.getAttribute("data-target"));
-            if (!panel) return;
-            const open = panel.classList.toggle("tg-open");
-            btn.textContent = open ? "Show less ▴" : "Show more ▾";
-          });
-        });
-        reportRender(overlayRoot, null, false);
-        offerCommunityPrompt(overlayRoot);
-        revealActions();
-      },
-      { attempts: 2 }
+  if (!clickedButton) {
+    summaryEl.innerHTML = formatSummary(
+      "TOS Guardian recently opened for this site. Review the terms before agreeing.",
+      []
     );
+    reportRender(overlayRoot, null);
+    revealActions();
+    return;
   }
 
-  requestAnalysis();
+  softNoticeTimer = setTimeout(() => {
+    if (analysisResponded || !overlay.isConnected) return;
+    summaryEl.innerHTML = formatSummary(
+      "TOS Guardian is still analyzing this agreement. Some sites take longer because legal pages and opt-out links have to be fetched and checked.",
+      []
+    );
+  }, SOFT_NOTICE_MS);
+
+  const deadline = Date.now() + HARD_DEADLINE_MS;
+  hardDeadlineTimer = setTimeout(() => {
+    if (analysisResponded || !overlay.isConnected) return;
+    showAnalysisError(
+      "TOS Guardian did not receive an analysis in time. You can go back and read the terms before agreeing.",
+      "timeout"
+    );
+  }, HARD_DEADLINE_MS);
+
+  sendMessageWithRetry(
+    {
+      action: "analyzeTos",
+      deadline,
+      text: boundMessageField(document.body.innerText, MAX_BACKGROUND_TEXT_CHARS),
+      pageHtml: boundMessageField(document.documentElement.innerHTML, MAX_BACKGROUND_HTML_CHARS),
+      // Observer mode only: the same id as this page's trigger fact.
+      ...(observerEnabled && currentTrigger ? { episodeId: currentTrigger.episodeId } : {})
+    },
+    (result, err) => {
+      if (analysisResponded || !overlay.isConnected) return;
+      if (err || typeof result?.summary !== "string" || !result.summary.trim()) {
+        showAnalysisError(
+          "TOS Guardian did not receive an analysis result. You can go back and read the terms before agreeing.",
+          "channel"
+        );
+        return;
+      }
+      analysisResponded = true;
+      clearAnalysisTimers();
+      summaryEl.innerHTML = formatSummary(result.summary, result.optOutLinks || [], result.unreadableDocs || []);
+      // Only the main point shows until the reader expands a section.
+      overlayRoot.querySelectorAll(".tg-more-toggle").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const panel = overlayRoot.getElementById(btn.getAttribute("data-target"));
+          if (!panel) return;
+          const open = panel.classList.toggle("tg-open");
+          btn.textContent = open ? "Show less ▴" : "Show more ▾";
+        });
+      });
+      reportRender(overlayRoot, null);
+      offerCommunityPrompt(overlayRoot);
+      revealActions();
+    },
+    { attempts: 1 }
+  );
 }
 
 // --- EVENT DELEGATION ---
 // Single capture-phase listener on document handles all agree-button clicks.
 // Resilient to React re-rendering DOM nodes.
-let interceptActive = false;
+let activeOverlay = null;
+let cacheLookupPending = false;
 const acknowledgedDomains = new Set();
+
+function interceptionInProgress() {
+  return cacheLookupPending || activeOverlay?.isConnected;
+}
 
 // --- OBSERVER (learning loop, phase 0) ---
 // Developer setting, off by default (tosGuardianObserver.enabled in storage).
@@ -654,7 +618,7 @@ function offerCommunityPrompt(overlayRoot) {
   }).catch(() => {});
 }
 
-function reportRender(overlayRoot, errorKind, retry) {
+function reportRender(overlayRoot, errorKind) {
   if (!observerEnabled || !currentTrigger || !overlayRoot) return;
   const count = (selector) => { try { return overlayRoot.querySelectorAll(selector).length; } catch (e) { return 0; } };
   const riskEl = (() => { try { const all = overlayRoot.querySelectorAll(".tg-risk"); return all[all.length - 1] || null; } catch (e) { return null; } })();
@@ -667,7 +631,7 @@ function reportRender(overlayRoot, errorKind, retry) {
     optOutLinksShown: count(".tg-optout-link"),
     unreadableShown: count(".tg-unreadable-link"),
     error: errorKind || "none",
-    retry: !!retry
+    retry: false
   };
   if (riskMatch) data.risk = riskMatch[1][0].toUpperCase() + riskMatch[1].slice(1);
   if (badgeMatch) data.confidenceLabel = badgeMatch[1][0].toUpperCase() + badgeMatch[1].slice(1);
@@ -679,13 +643,8 @@ function reportRender(overlayRoot, errorKind, retry) {
 // one site — no double-fire across the landing→auth hop, shared cache. (FIXPLAN #1)
 function currentDomainKey() { return registrableDomain(window.location.hostname); }
 
-// --- "Show on the next page" (FIXPLAN #5) ---
-// An agree-click on a button that navigates (e.g. "Get Started" → a signup subdomain)
-// tears this page down before the overlay can be seen, while the analysis keeps
-// running in the background and caches under the registrable domain. We persist a
-// short-lived marker on intercept; the destination page (same registrable domain)
-// re-shows the overlay on load so the user still sees the analysis. Cleared on
-// proceed/leave so it doesn't re-fire on later same-domain navigation.
+// A short-lived marker lets a same-domain destination show a reminder after
+// navigation interrupts an overlay. The original analysis may have run.
 const PENDING_OVERLAY_TTL_MS = 120000;
 function markPendingOverlay() {
   try { browser.storage.local.set({ tosPendingOverlay: { domain: currentDomainKey(), ts: Date.now() } }); } catch (e) {}
@@ -695,15 +654,9 @@ function clearPendingOverlay() {
 }
 function maybeShowPendingOverlay() {
   if (acknowledgedDomains.has(currentDomainKey())) return;
-  if (document.getElementById("tos-guardian-overlay")) return;
-  // Only re-show in a tab the user is actually looking at. The document fetcher
-  // loads legal docs in HIDDEN background tabs (background.js tabs.create
-  // active:false); content.js runs in those too, and because the pending marker
-  // is keyed by REGISTRABLE domain (#1) a hidden tab on www.acorns.com matches a
-  // marker set on signup.acorns.com → it would spawn a PHANTOM second relay from
-  // inside the fetcher's own throwaway tab (observed on Acorns + Navy Federal).
-  // A hidden fetch tab is never visible, so gate on visibility; a legitimately
-  // background-opened destination tab re-shows once the user focuses it. (FIXPLAN #5/#13)
+  if (interceptionInProgress()) return;
+  // Wait until the tab is visible so an inactive legal-document fetch tab
+  // cannot consume the reminder.
   if (document.visibilityState !== "visible") {
     document.addEventListener("visibilitychange", function onVis() {
       if (document.visibilityState !== "visible") return;
@@ -719,13 +672,9 @@ function maybeShowPendingOverlay() {
       if (!pending || pending.domain !== currentDomainKey()) return;
       if (Date.now() - pending.ts > PENDING_OVERLAY_TTL_MS) { clearPendingOverlay(); return; }
       if (acknowledgedDomains.has(currentDomainKey())) { clearPendingOverlay(); return; }
-      if (document.getElementById("tos-guardian-overlay")) return;
-      console.log("[TOS Guardian] Re-showing analysis on the destination page after navigation");
-      interceptActive = true;
-      setTimeout(() => { interceptActive = false; }, 5000);
-      const synthetic = { preventDefault() {}, stopImmediatePropagation() {}, stopPropagation() {}, target: document.body, currentTarget: document.body };
+      if (interceptionInProgress()) return;
       beginObservedTrigger("pending-reshow", "pending-reshow", document.body);
-      showGuardianOverlay(synthetic, null);
+      showGuardianOverlay(null);
       clearPendingOverlay();
     });
   } catch (e) {}
@@ -733,34 +682,32 @@ function maybeShowPendingOverlay() {
 
 document.addEventListener("click", (event) => {
   if (acknowledgedDomains.has(currentDomainKey())) return;
-  if (interceptActive) return;
 
   const eventPath = event.composedPath();
   const hookedEl = findHookedAncestor(event.target, eventPath) ||
     findAgreeControl(event.target, eventPath);
   if (!hookedEl) return;
-  if (hookedEl.dataset) hookedEl.dataset.tgHooked = "true";
-
   event.preventDefault();
   event.stopImmediatePropagation();
   event.stopPropagation();
-  interceptActive = true;
-  setTimeout(() => { interceptActive = false; }, 5000);
+  if (interceptionInProgress()) return;
+  if (hookedEl.dataset) hookedEl.dataset.tgHooked = "true";
+  cacheLookupPending = true;
 
   console.log('[TOS Guardian] Intercepted click on:', hookedEl.tagName);
   beginObservedTrigger("click", classifyAgreeButton(hookedEl).branch, hookedEl);
 
   const domain = currentDomainKey();
-  // Persist BEFORE any navigation can tear this page down, so the destination page
-  // can re-show the analysis. (FIXPLAN #5)
+  // Preserve a reminder in case navigation interrupts this overlay.
   markPendingOverlay();
 
   let responded = false;
   const fallbackTimer = setTimeout(() => {
     if (!responded) {
       responded = true;
+      cacheLookupPending = false;
       console.warn('[TOS Guardian] Background service worker did not respond — showing overlay');
-      showGuardianOverlay(event, hookedEl);
+      showGuardianOverlay(hookedEl);
     }
   }, 8000);
 
@@ -769,26 +716,26 @@ document.addEventListener("click", (event) => {
     (response, err) => {
       if (responded) return;
       responded = true;
+      cacheLookupPending = false;
       clearTimeout(fallbackTimer);
 
       if (err) {
         console.warn('[TOS Guardian] Message channel error:', err.message);
-        showGuardianOverlay(event, hookedEl);
+        showGuardianOverlay(hookedEl);
         return;
       }
       if (response && response.acknowledged) {
-        interceptActive = false;
         acknowledgedDomains.add(response.domain || domain);
+        clearPendingOverlay();
         return;
       }
-      showGuardianOverlay(event, hookedEl);
+      showGuardianOverlay(hookedEl);
     }
   );
 }, true);
 
 document.addEventListener("submit", (event) => {
   if (acknowledgedDomains.has(currentDomainKey())) return;
-  if (interceptActive) return;
 
   const form = event.target;
   if (!form || form.tagName !== "FORM") return;
@@ -804,12 +751,10 @@ document.addEventListener("submit", (event) => {
   event.preventDefault();
   event.stopImmediatePropagation();
 
-  const syntheticEvent = { preventDefault() {}, stopImmediatePropagation() {}, stopPropagation() {}, target: agreeBtn || form, currentTarget: form };
-  interceptActive = true;
-  setTimeout(() => { interceptActive = false; }, 5000);
+  if (interceptionInProgress()) return;
   markPendingOverlay(); // FIXPLAN #5 — survive a navigating submit
   beginObservedTrigger("submit", agreeBtn ? classifyAgreeButton(agreeBtn).branch : "form-context", agreeBtn || form);
-  showGuardianOverlay(syntheticEvent, agreeBtn || form);
+  showGuardianOverlay(agreeBtn || form);
 }, true);
 
 // Enter key on a FORMLESS login field (React/JS logins with no real <form>, where
@@ -820,7 +765,6 @@ document.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
   if (event.altKey || event.ctrlKey || event.metaKey) return;
   if (acknowledgedDomains.has(currentDomainKey())) return;
-  if (interceptActive) return;
 
   const field = event.target;
   if (!field || field.form) return;             // native form → submit listener handles it
@@ -831,13 +775,12 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   event.stopImmediatePropagation();
   event.stopPropagation();
-  interceptActive = true;
-  setTimeout(() => { interceptActive = false; }, 5000);
+  if (interceptionInProgress()) return;
 
   console.log('[TOS Guardian] Intercepted Enter on auth field:', field.tagName);
   markPendingOverlay(); // FIXPLAN #5 — survive a navigating submit
   beginObservedTrigger("enter", isPasswordField(field) ? "enter-password" : "enter-email", field);
-  showGuardianOverlay(event, field);
+  showGuardianOverlay(field);
 }, true);
 
 // --- BUTTON MARKING ---
@@ -909,8 +852,7 @@ function initTosGuardian() {
       if (response && response.acknowledged) acknowledgedDomains.add(response.domain || domain);
     }
     attachToButtons();
-    // If an agree-click on this registrable domain got cut off by navigation, re-show
-    // the analysis here (it's cached under the registrable domain). (FIXPLAN #5)
+    // Remind the user when this registrable domain had an interrupted overlay.
     maybeShowPendingOverlay();
     setTimeout(() => { attachToButtons(); }, 2000);
     setTimeout(() => { attachToButtons(); }, 4000);

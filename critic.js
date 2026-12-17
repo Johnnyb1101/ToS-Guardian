@@ -27,7 +27,7 @@ Respond in ONLY this JSON format, no other text:
 {"dataCollection":"verdict","dataSelling":"verdict","optOutRights":"verdict","howToOptOut":"verdict","autoRenewal":"verdict","dataDeletion":"verdict","flags":["short explanation of any unsupported or vague finding"]}`;
 
 // Returns one of: a verdict object (success); `null` when the critic was NOT run
-// (nothing to check, or no model/key configured); or `{ failed: true }` when it WAS
+// (nothing to check, or no model selected); or `{ failed: true }` when it WAS
 // attempted but couldn't produce a verdict (no response / unparseable / error). The
 // orchestrator treats the last case as fail-safe — confidence is capped, never Strong.
 // the model sometimes fences its JSON or follows it with prose, so take the
@@ -67,11 +67,11 @@ async function runCritic(analysisSummary, sourceText, provenance = null) {
 
   // Provider preference + local-Ollama URL only — API keys live on the proxy
   // (audit refactor #5); the /v2/analyze relay attaches them server-side.
-  const settings = await new Promise(resolve => {
+  const settings = provenance?.provider ? provenance : await new Promise(resolve => {
     browser.storage.local.get(['selectedProvider', 'ollamaBaseUrl'], resolve);
   });
 
-  const provider = settings.selectedProvider || 'anthropic';
+  const provider = provenance?.provider || settings.selectedProvider || 'anthropic';
   const model = CRITIC_MODELS[provider];
   if (!model) {
     console.log('[Critic] No critic model for provider:', provider);
@@ -107,6 +107,7 @@ ${trimmedSource}`;
       // CRITIC_MODELS above.
       const response = await proxyFetch(`${PROXY_URL}/v2/analyze`, {
         method: "POST",
+        redirect: "error",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           operation: "critic",
@@ -129,14 +130,8 @@ ${trimmedSource}`;
       });
 
       const data = await response.json().catch(() => ({}));
-      if (response.status === 503 && data.error === 'provider_not_configured') {
-        // No key configured on the server — same semantics as the old "no key
-        // in storage" path: the critic was NOT run (null), not a failed run.
-        console.log('[Critic] Provider key not configured on proxy — skipping critic');
-        return null;
-      }
-
-      if (!response.ok) {
+      // Once requested, even an unconfigured provider is a failed check.
+      if (!response.ok || data.error) {
         console.warn(`[Critic] Relay error (${response.status}): ${data.reason || data.error || 'unknown'}`);
         // The episode log keeps the HTTP status and the proxy's error code so a
         // failed critic is diagnosable from the record, not just the console.
@@ -162,6 +157,7 @@ ${trimmedSource}`;
 
       const response = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
+        redirect: "error",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model,
@@ -174,12 +170,13 @@ ${trimmedSource}`;
       });
 
       const data = await response.json();
+      if (!response.ok || data.error) return { failed: true, _reason: 'local-error' };
       responseText = data.choices?.[0]?.message?.content;
       stopReason = data.choices?.[0]?.finish_reason;
       criticModel = model;
     }
 
-    if (!responseText) {
+    if (typeof responseText !== 'string' || !responseText.trim()) {
       console.warn(`[Critic] No response text (stop_reason: ${stopReason || 'unknown'})`);
       return { failed: true, _reason: 'no-response' };
     }
@@ -213,24 +210,18 @@ ${trimmedSource}`;
 
     const validVerdicts = ['grounded', 'unsupported', 'vague', 'skipped'];
     const fields = ['dataCollection', 'dataSelling', 'optOutRights', 'howToOptOut', 'autoRenewal', 'dataDeletion'];
+    // An absent judgment is different from an explicit "skipped" verdict.
+    // A partial answer cannot authorize a confidence badge or a cache write.
+    if (stopReason && !['stop', 'end_turn'].includes(stopReason)) {
+      return { failed: true, _reason: 'incomplete' };
+    }
     for (const field of fields) {
       const rawVerdict = verdict[field];
-      // A field the model omitted entirely can't be judged — treat as 'skipped'
-      // (no penalty) rather than 'unsupported', so a malformed/partial response
-      // doesn't wrongly tank the score (matters most for newer fields).
-      if (rawVerdict === undefined || rawVerdict === null || rawVerdict === '') {
-        verdict[field] = 'skipped';
-        continue;
-      }
       const normalized = normalizeCriticVerdict(rawVerdict);
-      if (!validVerdicts.includes(normalized)) {
-        console.warn(`[Critic] Invalid verdict for ${field}: ${rawVerdict} — treating as unsupported`);
-        verdict[field] = 'unsupported';
-        verdict.flags = Array.isArray(verdict.flags) ? verdict.flags : [];
-        verdict.flags.push(`${field}: invalid critic verdict "${rawVerdict}" treated as unsupported`);
-      } else {
-        verdict[field] = normalized;
+      if (typeof rawVerdict !== 'string' || !validVerdicts.includes(normalized)) {
+        return { failed: true, _reason: 'invalid-verdict' };
       }
+      verdict[field] = normalized;
     }
 
     if (!Array.isArray(verdict.flags)) {

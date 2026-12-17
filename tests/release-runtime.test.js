@@ -165,6 +165,35 @@ function body(request) { return JSON.parse(request.options.body); }
   assert.strictEqual(mismatchedCritic._reason, 'release-mismatch');
   sent();
 
+  // A setting changed after the session opened cannot move either stage to
+  // another cloud provider or the local service.
+  storageData.selectedProvider = 'ollama';
+  for (const escalate of [false, true]) {
+    reply({ text: 'Pinned', configHash, releaseToken });
+    await context.analyzeWithModel('Legal text', 'https://example.com/privacy', escalate, session);
+    const analysis = sent();
+    assert.strictEqual(body(analysis).provider, 'anthropic');
+    assert.strictEqual(analysis.options.redirect, 'error');
+    reply({ text: verdictText, configHash });
+    const result = await context.runCritic('Pinned', 'Legal text', session);
+    assert.strictEqual(result.dataCollection, 'grounded');
+    const check = sent();
+    assert.strictEqual(body(check).provider, 'anthropic');
+    assert.strictEqual(check.options.redirect, 'error');
+  }
+  storageData.selectedProvider = 'anthropic';
+  for (const data of [
+    { text: '{}' }, { text: '{"dataCollection":"grounded"}' },
+    { text: verdictText.replace('grounded', 'unknown') }, { text: verdictText, stopReason: 'length' },
+    { text: verdictText, error: 'unavailable' }
+  ]) {
+    reply({ ...data, configHash, writeReceipt: 'unused' });
+    const invalid = await context.runCritic('Summary', 'Legal text', session);
+    assert.strictEqual(invalid.failed, true);
+    assert.strictEqual(invalid._writeReceipt, undefined);
+    sent();
+  }
+
   reply({ result: 'Cached analysis', configHash, opt_out_links: [] });
   assert.strictEqual((await context.readFromSupabase('example.com', 'policy text', session)).summary, 'Cached analysis');
   assert.strictEqual(sent().options.headers['X-Release-Token'], releaseToken);
