@@ -111,11 +111,6 @@ function createPipelineHost(options) {
     tosGuardianDebug: true,
     tosGuardianObserver: { enabled: true, port: 0 }
   }, opts.storage);
-  if (!opts.escalate) {
-    // a pre-exhausted cap is the only way to keep the orchestrator off Opus
-    storageData.opusEscalationData = { count: 5, resetAt: Date.now() + 365 * 24 * 60 * 60 * 1000 };
-  }
-
   const storage = {
     get(keys, callback) {
       const result = {};
@@ -192,6 +187,13 @@ function createPipelineHost(options) {
 
   // function declarations in the extension files land on the context global, so
   // assigning here replaces them for every caller inside the pipeline
+  const realRunOrchestrator = context.runOrchestrator;
+  context.runOrchestrator = (pageUrl, pageText, pageHtml, runOptions) =>
+    realRunOrchestrator(pageUrl, pageText, pageHtml, {
+      ...runOptions,
+      allowEscalation: opts.escalate === true && runOptions?.allowEscalation !== false
+    });
+
   context.fetchWithHiddenTab = async (url, { minLength = 500 } = {}) => {
     const fetched = await directFetch(url);
     if (!fetched) return null;

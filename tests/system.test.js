@@ -484,17 +484,24 @@ ${strongSummary('clean source')}`
       got.summary.includes('did not find any actual injection attempts'));
   });
 
-  // Escalation should fire at most five times within a 24h cap window, then reset after resetAt passes.
-  await runTest(async () => {
-    spies.analyzeWithModel.impl = async (_text, _source, escalate = false) => ({ summary: failedSummary(escalate ? 'Opus' : 'Haiku') });
-    for (let i = 0; i < 6; i++) await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
-    const firstWindowEscalations = spies.analyzeWithModel.calls.filter(args => args[2] === true).length;
-    mustEqual('runOrchestrator', 'escalates at most five times in window', 5, firstWindowEscalations);
-    mockNow += 25 * 60 * 60 * 1000;
-    await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
-    const afterResetEscalations = spies.analyzeWithModel.calls.filter(args => args[2] === true).length;
-    mustEqual('runOrchestrator', 'escalation resets after resetAt', 6, afterResetEscalations);
-  });
+  // Each eligible run gets one second pass, even with an old exhausted browser counter.
+  for (const legacy of [false, true]) {
+    await runTest(async () => {
+      const counter = { count: 5, resetAt: mockNow + 86400000 };
+      if (legacy) storageData.opusEscalationData = { ...counter };
+      spies.analyzeWithModel.impl = async () => ({ summary: failedSummary('weak') });
+      for (let i = 0; i < 7; i++) {
+        await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
+      }
+      const scenario = legacy ? 'old counter' : 'fresh profile';
+      mustDeep('runOrchestrator', `one escalation per eligible run beyond five (${scenario})`,
+        Array.from({ length: 7 }, () => [false, true]).flat(),
+        spies.analyzeWithModel.calls.map(args => args[2]));
+      mustEqual('runCritic', `both passes checked on every run (${scenario})`, 14, spies.runCritic.calls.length);
+      mustDeep('runOrchestrator', `no local allowance written (${scenario})`,
+        legacy ? counter : undefined, storageData.opusEscalationData);
+    });
+  }
 
   // Opus should replace Haiku only when its evaluated score is strictly greater.
   await runTest(async () => {
@@ -636,7 +643,6 @@ ${strongSummary('clean source')}`
 
   // Contradictory Adequate results should render but must not enter shared cache.
   await runTest(async () => {
-    storageData.opusEscalationData = { count: 5, resetAt: mockNow + 86400000 };
     context.evaluateAnalysis = () => ({
       score: 85,
       label: 'Adequate',
@@ -751,12 +757,13 @@ ${strongSummary('clean source')}`
     });
   }
 
-  for (const fault of ['lost analyzer', 'denied analyzer', 'failed critic', 'missing critic']) {
+  for (const fault of ['lost analyzer', 'denied analyzer', 'budget-limited analyzer', 'failed critic', 'missing critic']) {
     await runTest(async () => {
       spies.beginReleaseSession.impl = async () => cloudSession;
       spies.analyzeWithModel.impl = async (_text, _source, escalate) => {
         if (escalate && fault === 'lost analyzer') throw new Error('reply lost');
         if (escalate && fault === 'denied analyzer') return { status: 'error', summary: 'Error: access denied' };
+        if (escalate && fault === 'budget-limited analyzer') return { status: 'daily-limit', summary: 'Daily limit reached' };
         return {
           summary: escalate ? strongSummary('unchecked answer') : failedSummary('original answer'),
           providerTag: 'openai', configHash: cloudSession.configHash, releaseToken: escalate ? 'second' : 'rotated'
@@ -769,9 +776,8 @@ ${strongSummary('clean source')}`
         got.summary.includes('original answer') && !got.summary.includes('unchecked answer') &&
         context.formatSummary(got.summary).includes('additional review could not be completed'));
       mustDeep('runOrchestrator', `escalation with ${fault} has no replay or cache`,
-        [2, fault.endsWith('analyzer') ? 1 : 2, 0, 1],
-        [spies.analyzeWithModel.calls.length, spies.runCritic.calls.length, spies.saveAnalysis.calls.length,
-          storageData.opusEscalationData.count]);
+        [[false, true], fault.endsWith('analyzer') ? 1 : 2, 0],
+        [spies.analyzeWithModel.calls.map(args => args[2]), spies.runCritic.calls.length, spies.saveAnalysis.calls.length]);
       mustTrue('runOrchestrator', `escalation with ${fault} preserves the session provider`, true,
         spies.analyzeWithModel.calls.every(args => args[3].provider === 'openai') &&
         spies.runCritic.calls.every(args => args[2].provider === 'openai'));
@@ -1021,14 +1027,16 @@ ${strongSummary('clean source')}`
     mustEqual('observer', 'analyzer failure is an Error verdict with a false end.ok', 'Error/false', `${episode.stages.verdict.label}/${episode.stages.end.ok}`);
   });
 
-  // On: the escalation cap is recorded, not just logged.
+  // On: a legacy exhausted counter must not turn an attempted escalation into a cap event.
   await runTest(async () => {
     storageData.tosGuardianObserver = { enabled: true, port: 3123 };
     storageData.opusEscalationData = { count: 5, resetAt: mockNow + 86400000 };
-    spies.analyzeWithModel.impl = async () => ({ summary: failedSummary('capped') });
+    spies.analyzeWithModel.impl = async () => ({ summary: failedSummary('weak') });
     await context.runOrchestrator('https://chase.com/signup', 'page text', '<html></html>');
     const episode = context.assembleEpisode(spies.observerSink.calls.map(c => c[0]));
-    mustEqual('observer', 'escalation blocked by the cap is recorded', 'cap', episode.stages.escalate && episode.stages.escalate.reason);
+    const event = episode.stages.escalate;
+    mustDeep('observer', 'records the actual second pass despite old counter', [true, false, 'not-better'],
+      [event?.attempted, event?.capReached, event?.reason]);
   });
 
   // On: a sink that throws never disturbs the relay.

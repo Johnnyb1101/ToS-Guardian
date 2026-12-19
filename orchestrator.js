@@ -452,96 +452,74 @@ const unreadableDocs = [
     escalate: !!evaluation.escalate
   });
 
-  // --- ESCALATION (ESCALATION-002, ESCALATION-003, ESCALATION-006) ---
+  // The proxy reserves the cost of each call. Offline tools may opt out of the second pass.
   let escalatedAccepted = false;
-  if (evaluation.escalate && !deadlinePassed()) {
-    const capKey = 'opusEscalationData';
-    const capData = await browser.storage.local.get(capKey);
-    const stored = capData[capKey] || { count: 0, resetAt: 0 };
+  if (evaluation.escalate && options?.allowEscalation !== false && !deadlinePassed()) {
+    console.log(`[Orchestrator] Escalating — first-pass score: ${evaluation.score}`);
+    const escalationSession = result.configHash && result.releaseToken
+      ? { provider: releaseSession.provider, configHash: result.configHash, releaseToken: result.releaseToken }
+      : releaseSession;
+    const escalatedResult = await analyzeOnce(true, escalationSession);
+    const usable = analyzeStatusFor(escalatedResult) === 'ok';
+    const escalatedProvenance = usable ? criticProvenanceFor(escalatedResult) : null;
+    const escalatedCritic = usable ? await checkOnce(escalatedResult, escalatedProvenance) : null;
 
-    const now = Date.now();
-    if (now > stored.resetAt) {
-      stored.count = 0;
-      stored.resetAt = now + 24 * 60 * 60 * 1000;
-    }
-    const escalationCount = stored.count;
-    const CAP = 5;
+    if (usable && !escalatedCritic?.failed) {
+      const escalatedEvaluation = validateEvaluation(evaluateAnalysis(escalatedResult.summary, escalatedCritic));
+      console.log(`[Orchestrator] Escalated score: ${escalatedEvaluation.score} | Label: ${escalatedEvaluation.label}`);
 
-    const shouldEscalate = escalationCount < CAP;
+      // FIXPLAN #2b — escalation is a QUALITY GATE, not a score-maximizer. The
+      // stronger model may be MORE skeptical: if it finds the core privacy/
+      // consumer-rights claims less grounded than the first pass did, or detects a
+      // retrieval failure the first pass missed, that downgrade must be honored —
+      // not discarded for the rosier first pass (which would overstate confidence
+      // on a document we couldn't actually read).
+      const escalatedWorseGrounding =
+        (mentionsRetrievalFailure(escalatedResult.summary) && !mentionsRetrievalFailure(result.summary)) ||
+        coreCriticConcernCount(escalatedCritic) > coreCriticConcernCount(criticVerdict);
 
-    if (shouldEscalate) {
-      console.log(`[Orchestrator] Escalating to Opus — first-pass score: ${evaluation.score}, count: ${escalationCount + 1}/${CAP} (resets ${new Date(stored.resetAt).toLocaleTimeString()})`);
-      // Reserve the local allowance before dispatch. A lost reply still counts.
-      stored.count = escalationCount + 1;
-      await browser.storage.local.set({ [capKey]: stored });
-      const escalationSession = result.configHash && result.releaseToken
-        ? { provider: releaseSession.provider, configHash: result.configHash, releaseToken: result.releaseToken }
-        : releaseSession;
-      const escalatedResult = await analyzeOnce(true, escalationSession);
-      const usable = analyzeStatusFor(escalatedResult) === 'ok';
-      const escalatedProvenance = usable ? criticProvenanceFor(escalatedResult) : null;
-      const escalatedCritic = usable ? await checkOnce(escalatedResult, escalatedProvenance) : null;
-
-      if (usable && !escalatedCritic?.failed) {
-        const escalatedEvaluation = validateEvaluation(evaluateAnalysis(escalatedResult.summary, escalatedCritic));
-        console.log(`[Orchestrator] Opus score: ${escalatedEvaluation.score} | Label: ${escalatedEvaluation.label}`);
-
-        // FIXPLAN #2b — escalation is a QUALITY GATE, not a score-maximizer. The
-        // stronger model may be MORE skeptical: if it finds the core privacy/
-        // consumer-rights claims less grounded than the first pass did, or detects a
-        // retrieval failure the first pass missed, that downgrade must be honored —
-        // not discarded for the rosier first pass (which would overstate confidence
-        // on a document we couldn't actually read).
-        const escalatedWorseGrounding =
-          (mentionsRetrievalFailure(escalatedResult.summary) && !mentionsRetrievalFailure(result.summary)) ||
-          coreCriticConcernCount(escalatedCritic) > coreCriticConcernCount(criticVerdict);
-
-        let escalationReason = 'not-better';
-        if (escalatedEvaluation.score > evaluation.score) {
-          result = escalatedResult;
-          evaluation = escalatedEvaluation;
-          criticVerdict = escalatedCritic;
-          cacheWriteReceipt = escalatedCritic?._writeReceipt || null;
-          activeCacheContext = escalatedProvenance?.cacheContext;
-          escalatedAccepted = true;
-          escalationReason = 'higher-score';
-          console.log(`[Orchestrator] Opus result accepted — higher quality score`);
-        } else if (escalatedWorseGrounding) {
-          result = escalatedResult;
-          evaluation = escalatedEvaluation;
-          criticVerdict = escalatedCritic;
-          cacheWriteReceipt = escalatedCritic?._writeReceipt || null;
-          activeCacheContext = escalatedProvenance?.cacheContext;
-          escalatedAccepted = true;
-          escalationReason = 'conservative-grounding';
-          console.log(`[Orchestrator] Opus downgraded core grounding — adopting the more conservative result`);
-        } else {
-          console.log(`[Orchestrator] Opus result not better — keeping first-pass result`);
-        }
-        {
-          const facts = analyzeFactsFor(escalatedResult, enrichedText, true, false);
-          rec.record('escalate', {
-            attempted: true, capReached: false,
-            model: facts.model, stopReason: facts.stopReason, usage: facts.usage, status: facts.status,
-            score: Number.isInteger(escalatedEvaluation.score) ? escalatedEvaluation.score : Math.round(escalatedEvaluation.score),
-            label: escalatedEvaluation.label,
-            accepted: escalatedAccepted, reason: escalationReason,
-            criticRan: !!escalatedCritic, criticFailed: false,
-            criticConcerns: coreCriticConcernCount(escalatedCritic)
-          });
-        }
+      let escalationReason = 'not-better';
+      if (escalatedEvaluation.score > evaluation.score) {
+        result = escalatedResult;
+        evaluation = escalatedEvaluation;
+        criticVerdict = escalatedCritic;
+        cacheWriteReceipt = escalatedCritic?._writeReceipt || null;
+        activeCacheContext = escalatedProvenance?.cacheContext;
+        escalatedAccepted = true;
+        escalationReason = 'higher-score';
+        console.log(`[Orchestrator] Escalated result accepted — higher quality score`);
+      } else if (escalatedWorseGrounding) {
+        result = escalatedResult;
+        evaluation = escalatedEvaluation;
+        criticVerdict = escalatedCritic;
+        cacheWriteReceipt = escalatedCritic?._writeReceipt || null;
+        activeCacheContext = escalatedProvenance?.cacheContext;
+        escalatedAccepted = true;
+        escalationReason = 'conservative-grounding';
+        console.log(`[Orchestrator] Second pass downgraded core grounding — adopting the more conservative result`);
       } else {
-        // Never let an unchecked replacement displace the checked first answer.
-        evaluation = {
-          ...evaluation, passed: false, escalate: false,
-          warning: ['The additional review could not be completed. Showing the first analysis.', evaluation.warning].filter(Boolean).join(' ')
-        };
-        rec.record('escalate', { attempted: true, capReached: false, status: 'error', accepted: false, reason: 'failed',
-          criticRan: !!escalatedCritic, criticFailed: !!escalatedCritic?.failed });
+        console.log(`[Orchestrator] Escalated result not better — keeping first-pass result`);
+      }
+      {
+        const facts = analyzeFactsFor(escalatedResult, enrichedText, true, false);
+        rec.record('escalate', {
+          attempted: true, capReached: false,
+          model: facts.model, stopReason: facts.stopReason, usage: facts.usage, status: facts.status,
+          score: Number.isInteger(escalatedEvaluation.score) ? escalatedEvaluation.score : Math.round(escalatedEvaluation.score),
+          label: escalatedEvaluation.label,
+          accepted: escalatedAccepted, reason: escalationReason,
+          criticRan: !!escalatedCritic, criticFailed: false,
+          criticConcerns: coreCriticConcernCount(escalatedCritic)
+        });
       }
     } else {
-      console.log(`[Orchestrator] Opus cap reached (${escalationCount}/${CAP}) — using first-pass result. Resets ${new Date(stored.resetAt).toLocaleTimeString()}`);
-      rec.record('escalate', { attempted: false, capReached: true, accepted: false, reason: 'cap' });
+      // Never let an unchecked replacement displace the checked first answer.
+      evaluation = {
+        ...evaluation, passed: false, escalate: false,
+        warning: ['The additional review could not be completed. Showing the first analysis.', evaluation.warning].filter(Boolean).join(' ')
+      };
+      rec.record('escalate', { attempted: true, capReached: false, status: 'error', accepted: false, reason: 'failed',
+        criticRan: !!escalatedCritic, criticFailed: !!escalatedCritic?.failed });
     }
   }
 

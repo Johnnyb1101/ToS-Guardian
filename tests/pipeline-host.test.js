@@ -67,10 +67,57 @@ function ok(label, condition, detail = '') {
   ok('cache reads are disabled when cache is off', (await ctx.readFromSupabase('example.com', '')) === null);
   ok('cache and learned-site writes are disabled when write is off', (await ctx.writeToSupabase('example.com', {}, 'anthropic')) === null && (await ctx.learnSite('https://example.com/', 'a', 'b')) === null);
   ok('the critic is disabled when critic is off', (await ctx.runCritic({}, '')) === null);
-  ok('escalation cap is pre-exhausted by default', host.storageData.opusEscalationData && host.storageData.opusEscalationData.count === 5);
-
-  const withEscalation = createPipelineHost({ proxyUrl: 'http://127.0.0.1:9', escalate: true });
-  ok('escalation cap is untouched when escalate is on', withEscalation.storageData.opusEscalationData === undefined);
+  // Exercise the real orchestrator and evaluator without network requests.
+  {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async () => { throw new Error('Unexpected network request'); };
+    try {
+      const text = '=== TERMS OF SERVICE ===\nYou agree to binding arbitration. Limitation of liability and indemnification apply.\n\n' +
+        '=== PRIVACY POLICY ===\nInformation we collect: personal information. We may share your information with affiliates, nonaffiliates, joint marketing partners, and service providers. Your rights include the ability to opt out and request deletion. Cookies and consent apply.';
+      const summary = [
+        '\u{1F4E5} WHAT THEY COLLECT',
+        '\u{1F534} DATA SELLING & SHARING',
+        '\u{1F534} OPT-OUT RIGHTS',
+        '\u{1F4CB} HOW TO OPT OUT RIGHT NOW',
+        '\u{1F7E1} AUTO-RENEWAL & BILLING',
+        '\u{1F7E2} DATA DELETION RIGHTS'
+      ].map(section => section + '\nNot covered in this document.').join('\n\n');
+      const episodeOptions = { episodeId: '0123456789abcdef', mode: 'batch', sample: 3 };
+      const cases = [
+        { label: 'escalation is disabled by default', attempts: [false] },
+        { label: 'a string cannot opt in to escalation', hostOptions: { escalate: 'false' }, attempts: [false] },
+        { label: 'a default host cannot enable escalation for a single run', runOptions: { allowEscalation: true }, attempts: [false] },
+        { label: 'an explicitly disabled host cannot enable escalation for a single run', hostOptions: { escalate: false }, runOptions: { ...episodeOptions, allowEscalation: true }, attempts: [false] },
+        { label: 'an enabled host follows the evaluator', hostOptions: { escalate: true }, attempts: [false, true] },
+        { label: 'an enabled host respects a stricter per-run setting', hostOptions: { escalate: true }, runOptions: { allowEscalation: false }, attempts: [false] }
+      ];
+      for (const { label, hostOptions, runOptions, attempts } of cases) {
+        const localHost = createPipelineHost({ proxyUrl: 'http://127.0.0.1:9', critic: false, ...hostOptions });
+        const localCtx = localHost.context;
+        const calls = [];
+        localCtx.beginReleaseSession = async () => ({ local: true });
+        localCtx.lookupSite = async () => null;
+        localCtx.fetcherAgent = async () => ({ text, sourceUrl: 'https://x.example/terms' });
+        localCtx.linkFollowerStub = async source => ({ text: source, optOutLinks: [] });
+        localCtx.analyzeWithModel = async (_text, _source, escalate) => {
+          calls.push(escalate);
+          return { summary };
+        };
+        const state = localHost.newRunState();
+        await localHost.run(state, () => localCtx.runOrchestrator('https://x.example/terms', '', '', runOptions));
+        const evaluation = state.events.find(e => e.stage === 'evaluate');
+        ok(label, evaluation?.data.escalate === true && JSON.stringify(calls) === JSON.stringify(attempts), JSON.stringify(calls));
+        ok('host does not seed or persist escalation-cap storage', localHost.storageData.opusEscalationData === undefined);
+        if (runOptions?.episodeId) {
+          const relay = state.events.find(e => e.stage === 'relay');
+          ok('host preserves episode options when disabling escalation', relay?.episodeId === episodeOptions.episodeId &&
+            relay.data.mode === episodeOptions.mode && relay.data.sample === episodeOptions.sample);
+        }
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
 
   {
     const realFetch = globalThis.fetch;
